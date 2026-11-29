@@ -47,6 +47,8 @@ connections_lock = threading.Lock()
 # Replication configuration
 server_role = "master"  # Default role
 replicaof_config = None  # Will store (host, port) if this server is a replica
+master_replid = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"  # Hardcoded replication ID
+master_repl_offset = 0  # Replication offset starts at 0
 
 
 def parse_resp(data):
@@ -321,12 +323,12 @@ def execute_command(command_parts):
         
         if section == "replication":
             # Return replication section information
-            info_response = f"role:{server_role}"
+            info_response = f"role:{server_role}\r\nmaster_replid:{master_replid}\r\nmaster_repl_offset:{master_repl_offset}"
             return encode_bulk_string(info_response)
         else:
             # For now, only support replication section
             # Return empty for other sections or default to replication
-            info_response = f"role:{server_role}"
+            info_response = f"role:{server_role}\r\nmaster_replid:{master_replid}\r\nmaster_repl_offset:{master_repl_offset}"
             return encode_bulk_string(info_response)
     elif command == "WATCH":
         if len(command_parts) < 2:
