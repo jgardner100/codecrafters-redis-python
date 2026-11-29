@@ -1327,6 +1327,52 @@ def is_stream_id_valid(new_id_str, last_id_str=None):
     return True, None, new_id_str
 
 
+def connect_to_master():
+    """
+    Connect to the master server and perform the initial handshake.
+    
+    The handshake consists of:
+    1. Send PING command as RESP array
+    2. Send REPLCONF twice
+    3. Send PSYNC
+    
+    For now, we implement step 1: sending PING.
+    """
+    global replicaof_config
+    
+    if replicaof_config is None:
+        return  # Not a replica, skip master connection
+    
+    master_host, master_port = replicaof_config
+    
+    try:
+        # Connect to the master
+        master_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        master_socket.connect((master_host, master_port))
+        
+        print(f"Connected to master at {master_host}:{master_port}")
+        
+        # Step 1: Send PING command as RESP array
+        # Format: *1\r\n$4\r\nPING\r\n
+        ping_command = encode_array(["PING"])
+        master_socket.sendall(ping_command)
+        
+        print(f"Sent PING command to master")
+        
+        # Receive response from master
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # TODO: In later stages, implement steps 2 and 3 (REPLCONF and PSYNC)
+        # and keep the connection open to receive updates from master
+        
+        # For now, close the connection after handshake
+        master_socket.close()
+        
+    except Exception as e:
+        print(f"Error connecting to master: {e}")
+
+
 def handle_client(conn, addr):
     """Handle a single client connection."""
     global active_connections
@@ -1648,6 +1694,14 @@ def main():
     
     # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
+
+    # If this is a replica, connect to the master in a separate thread
+    if replicaof_config is not None:
+        master_thread = threading.Thread(
+            target=connect_to_master,
+            daemon=True
+        )
+        master_thread.start()
 
     # Start metrics server in a separate daemon thread
     metrics_thread = threading.Thread(
