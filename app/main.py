@@ -317,6 +317,11 @@ def execute_command(command_parts):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
+    elif command == "REPLCONF":
+        # As a master, we receive REPLCONF commands from replicas during handshake
+        # For now, we simply respond with +OK for any REPLCONF command
+        # In this stage, we safely ignore the arguments
+        return b"+OK\r\n"
     elif command == "INFO":
         # INFO command with optional section argument
         section = "all"  # Default section
