@@ -306,6 +306,22 @@ def execute_command(command_parts):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
+    elif command == "INFO":
+        # INFO command with optional section argument
+        section = "all"  # Default section
+        
+        if len(command_parts) > 1:
+            section = command_parts[1].lower()
+        
+        if section == "replication":
+            # Return replication section information
+            info_response = "role:master"
+            return encode_bulk_string(info_response)
+        else:
+            # For now, only support replication section
+            # Return empty for other sections or default to replication
+            info_response = "role:master"
+            return encode_bulk_string(info_response)
     elif command == "WATCH":
         if len(command_parts) < 2:
             return b"-ERR wrong number of arguments for 'watch' command\r\n"
