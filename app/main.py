@@ -4,6 +4,7 @@
 import socket
 import threading
 import time
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -1551,29 +1552,64 @@ redis_connections_active {current_connections}
         pass
 
 
-def run_metrics_server():
+def run_metrics_server(port):
     """Run the Prometheus metrics HTTP server."""
     metrics_server = HTTPServer(('0.0.0.0', 8100), MetricsHandler)
     print("Prometheus metrics server listening on 0.0.0.0:8100")
     metrics_server.serve_forever()
 
 
+def parse_arguments():
+    """
+    Parse command-line arguments.
+    
+    Supports:
+    --port <port_number>: Specify the port for the Redis server (default: 6379)
+    
+    Returns the port number.
+    """
+    port = 6379  # Default port
+    
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        
+        if arg == "--port" and i + 1 < len(sys.argv):
+            try:
+                port = int(sys.argv[i + 1])
+                if port < 1 or port > 65535:
+                    print(f"Error: Port number must be between 1 and 65535, got {port}")
+                    sys.exit(1)
+                i += 2
+            except ValueError:
+                print(f"Error: Port must be a valid integer, got {sys.argv[i + 1]}")
+                sys.exit(1)
+        else:
+            i += 1
+    
+    return port
+
+
 def main():
     print("Logging starts here.")
+    
+    # Parse command-line arguments to get the port
+    port = parse_arguments()
 
     # Start metrics server in a separate daemon thread
     metrics_thread = threading.Thread(
         target=run_metrics_server,
+        args=(port,),
         daemon=True
     )
     metrics_thread.start()
 
     server_socket = socket.create_server(
-        ("0.0.0.0", 6379),
+        ("0.0.0.0", port),
         reuse_port=True
     )
 
-    print("Redis server listening on 0.0.0.0:6379")
+    print(f"Redis server listening on 0.0.0.0:{port}")
 
     while True:
         conn, addr = server_socket.accept()
