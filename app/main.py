@@ -33,6 +33,11 @@ transaction_states_lock = threading.Lock()
 watched_keys = {}
 watched_keys_lock = threading.Lock()
 
+# Dictionary to track dirty flags for watched keys
+# Format: {connection_id: set of dirty keys}
+dirty_watched_keys = {}
+dirty_watched_keys_lock = threading.Lock()
+
 # Metrics tracking
 start_time = time.time()
 active_connections = 0
@@ -273,6 +278,15 @@ def encode_response(response_obj):
     return encode_bulk_string(str(response_obj))
 
 
+def mark_key_dirty(key):
+    """Mark all connections that are watching this key as having a dirty watch."""
+    with dirty_watched_keys_lock:
+        with watched_keys_lock:
+            for conn_id, watched in watched_keys.items():
+                if key in watched:
+                    dirty_watched_keys.setdefault(conn_id, set()).add(key)
+
+
 def execute_command(command_parts):
     """
     Execute a single command and return the response as a bytes object (raw RESP).
@@ -339,6 +353,9 @@ def execute_command(command_parts):
             else:
                 expiry_times.pop(key, None)
         
+        # Mark the key as dirty for all watching connections
+        mark_key_dirty(key)
+        
         return b"+OK\r\n"
     elif command == "GET":
         if len(command_parts) < 2:
@@ -379,6 +396,9 @@ def execute_command(command_parts):
                 except ValueError:
                     return b"-ERR value is not an integer or out of range\r\n"
         
+        # Mark the key as dirty for all watching connections
+        mark_key_dirty(key)
+        
         return encode_integer(new_value)
     elif command == "TYPE":
         if len(command_parts) < 2:
@@ -410,6 +430,9 @@ def execute_command(command_parts):
             else:
                 return b"-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
         
+        # Mark the key as dirty for all watching connections
+        mark_key_dirty(key)
+        
         notify_blocked_clients(key, elements[0])
         return encode_integer(list_length)
     elif command == "LPUSH":
@@ -434,6 +457,9 @@ def execute_command(command_parts):
                 list_length = len(current_value)
             else:
                 return b"-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+        
+        # Mark the key as dirty for all watching connections
+        mark_key_dirty(key)
         
         notify_blocked_clients(key, elements[0])
         return encode_integer(list_length)
@@ -632,6 +658,9 @@ def execute_command(command_parts):
             
             # Notify any blocked XREAD clients
             notify_blocked_streams(key)
+        
+        # Mark the key as dirty for all watching connections
+        mark_key_dirty(key)
         
         return encode_bulk_string(final_id)
     elif command == "XRANGE":
@@ -1290,6 +1319,10 @@ def handle_client(conn, addr):
     with watched_keys_lock:
         watched_keys[conn_id] = set()
     
+    # Initialize dirty watched keys for this connection
+    with dirty_watched_keys_lock:
+        dirty_watched_keys[conn_id] = set()
+    
     try:
         with conn:
             while True:
@@ -1352,23 +1385,44 @@ def handle_client(conn, addr):
                         # EXEC called without MULTI
                         conn.sendall(encode_error("ERR EXEC without MULTI"))
                     else:
-                        # Execute the queued commands and collect results
-                        results = []
-                        for queued_cmd in queued_commands:
-                            # Execute each command and collect the raw response
-                            cmd_response = execute_command(queued_cmd)
-                            results.append(cmd_response)
+                        # Check if any watched keys have been modified
+                        with dirty_watched_keys_lock:
+                            has_dirty_keys = len(dirty_watched_keys.get(conn_id, set())) > 0
                         
-                        # Build the array response
-                        if not results:
-                            # Empty transaction
-                            response = encode_array([])
-                            conn.sendall(response)
+                        if has_dirty_keys:
+                            # Transaction aborted due to watched key modification
+                            # Clear the watch state
+                            with watched_keys_lock:
+                                watched_keys[conn_id] = set()
+                            with dirty_watched_keys_lock:
+                                dirty_watched_keys[conn_id] = set()
+                            
+                            # Return null array
+                            conn.sendall(encode_null_array())
                         else:
-                            # Build array of results as a string array representation
-                            # We need to parse the results and re-encode them as an array
-                            array_response = build_array_from_responses(results)
-                            conn.sendall(array_response)
+                            # Execute the queued commands and collect results
+                            results = []
+                            for queued_cmd in queued_commands:
+                                # Execute each command and collect the raw response
+                                cmd_response = execute_command(queued_cmd)
+                                results.append(cmd_response)
+                            
+                            # Clear the watch state after successful execution
+                            with watched_keys_lock:
+                                watched_keys[conn_id] = set()
+                            with dirty_watched_keys_lock:
+                                dirty_watched_keys[conn_id] = set()
+                            
+                            # Build the array response
+                            if not results:
+                                # Empty transaction
+                                response = encode_array([])
+                                conn.sendall(response)
+                            else:
+                                # Build array of results as a string array representation
+                                # We need to parse the results and re-encode them as an array
+                                array_response = build_array_from_responses(results)
+                                conn.sendall(array_response)
                 
                 # Handle DISCARD command
                 elif command == "DISCARD":
@@ -1377,6 +1431,12 @@ def handle_client(conn, addr):
                         if is_in_transaction:
                             transaction_states[conn_id]["in_transaction"] = False
                             transaction_states[conn_id]["queued_commands"] = []
+                    
+                    # Clear the watch state after DISCARD
+                    with watched_keys_lock:
+                        watched_keys[conn_id] = set()
+                    with dirty_watched_keys_lock:
+                        dirty_watched_keys[conn_id] = set()
                     
                     if not is_in_transaction:
                         conn.sendall(encode_error("ERR DISCARD without MULTI"))
@@ -1406,6 +1466,10 @@ def handle_client(conn, addr):
         # Clean up watched keys for this connection
         with watched_keys_lock:
             watched_keys.pop(conn_id, None)
+        
+        # Clean up dirty watched keys for this connection
+        with dirty_watched_keys_lock:
+            dirty_watched_keys.pop(conn_id, None)
         
         print(f"Client disconnected: {addr}")
 
