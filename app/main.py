@@ -1338,9 +1338,9 @@ def connect_to_master():
     1. Send PING command as RESP array
     2. Send REPLCONF listening-port <PORT>
     3. Send REPLCONF capa psync2
-    4. Send PSYNC (implemented in later stages)
+    4. Send PSYNC ? -1
     
-    For this stage, we implement steps 1-3.
+    For this stage, we implement all four steps.
     """
     global replicaof_config, replica_port
     
@@ -1386,8 +1386,17 @@ def connect_to_master():
         response = master_socket.recv(1024)
         print(f"Received response from master: {response}")
         
-        # TODO: In later stages, implement step 4 (PSYNC)
-        # and keep the connection open to receive updates from master
+        # Step 4: Send PSYNC ? -1
+        # Format: *3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n
+        psync_command = encode_array(["PSYNC", "?", "-1"])
+        master_socket.sendall(psync_command)
+        print(f"Sent PSYNC ? -1 to master")
+        
+        # Receive response from master (should be +FULLRESYNC <REPL_ID> 0\r\n)
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # TODO: In later stages, keep the connection open to receive updates from master
         
         # For now, close the connection after handshake
         master_socket.close()
