@@ -44,6 +44,10 @@ start_time = time.time()
 active_connections = 0
 connections_lock = threading.Lock()
 
+# Replication configuration
+server_role = "master"  # Default role
+replicaof_config = None  # Will store (host, port) if this server is a replica
+
 
 def parse_resp(data):
     """
@@ -294,6 +298,8 @@ def execute_command(command_parts):
     
     Returns bytes suitable for sending directly to the client.
     """
+    global server_role
+    
     if not command_parts:
         return encode_error("ERR empty command")
     
@@ -315,12 +321,12 @@ def execute_command(command_parts):
         
         if section == "replication":
             # Return replication section information
-            info_response = "role:master"
+            info_response = f"role:{server_role}"
             return encode_bulk_string(info_response)
         else:
             # For now, only support replication section
             # Return empty for other sections or default to replication
-            info_response = "role:master"
+            info_response = f"role:{server_role}"
             return encode_bulk_string(info_response)
     elif command == "WATCH":
         if len(command_parts) < 2:
@@ -1581,9 +1587,13 @@ def parse_arguments():
     
     Supports:
     --port <port_number>: Specify the port for the Redis server (default: 6379)
+    --replicaof <host> <port>: Specify this server as a replica of another server
     
     Returns the port number.
+    Sets global server_role and replicaof_config based on arguments.
     """
+    global server_role, replicaof_config
+    
     port = 6379  # Default port
     
     i = 1
@@ -1600,6 +1610,29 @@ def parse_arguments():
             except ValueError:
                 print(f"Error: Port must be a valid integer, got {sys.argv[i + 1]}")
                 sys.exit(1)
+        elif arg == "--replicaof" and i + 1 < len(sys.argv):
+            parts = sys.argv[i + 1].strip().split()
+            if len(parts) == 2:
+                master_host, master_port_str = parts
+                next_i = i + 2
+            elif len(parts) == 1 and i + 2 < len(sys.argv):
+                master_host, master_port_str = parts[0], sys.argv[i + 2]
+                next_i = i + 3
+            else:
+                print(f"Error: Invalid --replicaof argument: {sys.argv[i + 1]}")
+                sys.exit(1)
+
+            try:
+                master_port = int(master_port_str)
+                if master_port < 1 or master_port > 65535:
+                    print(f"Error: Master port number must be between 1 and 65535, got {master_port}")
+                    sys.exit(1)
+                server_role = "slave"
+                replicaof_config = (master_host, master_port)
+                i = next_i
+            except ValueError:
+                print(f"Error: Master port must be a valid integer, got {master_port_str}")
+                sys.exit(1)
         else:
             i += 1
     
@@ -1607,9 +1640,11 @@ def parse_arguments():
 
 
 def main():
+    global server_role
+    
     print("Logging starts here.")
     
-    # Parse command-line arguments to get the port
+    # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
 
     # Start metrics server in a separate daemon thread
