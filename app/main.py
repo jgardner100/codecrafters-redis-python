@@ -312,6 +312,10 @@ def execute_command(command_parts):
         # For this stage, we only need to parse and respond with +OK
         # In later stages, we'll implement the actual watch tracking
         return b"+OK\r\n"
+    elif command == "UNWATCH":
+        # UNWATCH takes no arguments and always returns +OK
+        # The actual clearing of watched keys is handled in handle_client
+        return b"+OK\r\n"
     elif command == "SET":
         if len(command_parts) < 3:
             return b"-ERR wrong number of arguments for 'set' command\r\n"
@@ -1371,6 +1375,24 @@ def handle_client(conn, addr):
                                 for key in command_parts[1:]:
                                     watched_keys[conn_id].add(key)
                             conn.sendall(encode_simple_string("OK"))
+                
+                # Handle UNWATCH command
+                elif command == "UNWATCH":
+                    if in_transaction:
+                        # UNWATCH called inside a transaction
+                        conn.sendall(encode_error("ERR UNWATCH inside MULTI is not allowed"))
+                    else:
+                        # UNWATCH called outside transaction
+                        # Clear all watched keys for this connection
+                        with watched_keys_lock:
+                            watched_keys[conn_id] = set()
+                        
+                        # Clear dirty watched keys for this connection
+                        with dirty_watched_keys_lock:
+                            dirty_watched_keys[conn_id] = set()
+                        
+                        # Return +OK
+                        conn.sendall(encode_simple_string("OK"))
                 
                 # Handle EXEC command
                 elif command == "EXEC":
