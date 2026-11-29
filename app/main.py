@@ -50,6 +50,9 @@ replicaof_config = None  # Will store (host, port) if this server is a replica
 master_replid = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"  # Hardcoded replication ID
 master_repl_offset = 0  # Replication offset starts at 0
 
+# Replica listening port (to be set when --port is parsed)
+replica_port = 6379
+
 
 def parse_resp(data):
     """
@@ -1333,12 +1336,13 @@ def connect_to_master():
     
     The handshake consists of:
     1. Send PING command as RESP array
-    2. Send REPLCONF twice
-    3. Send PSYNC
+    2. Send REPLCONF listening-port <PORT>
+    3. Send REPLCONF capa psync2
+    4. Send PSYNC (implemented in later stages)
     
-    For now, we implement step 1: sending PING.
+    For this stage, we implement steps 1-3.
     """
-    global replicaof_config
+    global replicaof_config, replica_port
     
     if replicaof_config is None:
         return  # Not a replica, skip master connection
@@ -1356,14 +1360,33 @@ def connect_to_master():
         # Format: *1\r\n$4\r\nPING\r\n
         ping_command = encode_array(["PING"])
         master_socket.sendall(ping_command)
-        
         print(f"Sent PING command to master")
         
         # Receive response from master
         response = master_socket.recv(1024)
         print(f"Received response from master: {response}")
         
-        # TODO: In later stages, implement steps 2 and 3 (REPLCONF and PSYNC)
+        # Step 2: Send REPLCONF listening-port <PORT>
+        # Format: *3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n6380\r\n
+        replconf_port_command = encode_array(["REPLCONF", "listening-port", str(replica_port)])
+        master_socket.sendall(replconf_port_command)
+        print(f"Sent REPLCONF listening-port {replica_port} to master")
+        
+        # Receive response from master (should be +OK\r\n)
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # Step 3: Send REPLCONF capa psync2
+        # Format: *3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n
+        replconf_capa_command = encode_array(["REPLCONF", "capa", "psync2"])
+        master_socket.sendall(replconf_capa_command)
+        print(f"Sent REPLCONF capa psync2 to master")
+        
+        # Receive response from master (should be +OK\r\n)
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # TODO: In later stages, implement step 4 (PSYNC)
         # and keep the connection open to receive updates from master
         
         # For now, close the connection after handshake
@@ -1640,7 +1663,7 @@ def parse_arguments():
     Returns the port number.
     Sets global server_role and replicaof_config based on arguments.
     """
-    global server_role, replicaof_config
+    global server_role, replicaof_config, replica_port
     
     port = 6379  # Default port
     
@@ -1651,6 +1674,7 @@ def parse_arguments():
         if arg == "--port" and i + 1 < len(sys.argv):
             try:
                 port = int(sys.argv[i + 1])
+                replica_port = port  # Store the port for REPLCONF
                 if port < 1 or port > 65535:
                     print(f"Error: Port number must be between 1 and 65535, got {port}")
                     sys.exit(1)
