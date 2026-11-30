@@ -388,6 +388,7 @@ def propagate_command_to_replicas(command_parts):
     for replica_id, replica_socket in replica_list:
         try:
             replica_socket.sendall(command_encoded)
+            print(f"Propagated command {command_parts[0]} to replica {replica_id}")
         except (socket.error, BrokenPipeError) as e:
             # Connection failed, mark for removal
             print(f"Failed to send command to replica {replica_id}: {e}")
@@ -403,6 +404,7 @@ def propagate_command_to_replicas(command_parts):
                     except:
                         pass
                     del replicas[replica_id]
+                    print(f"Removed replica {replica_id} due to connection error")
 
 
 def execute_command(command_parts):
@@ -1472,7 +1474,7 @@ def handle_client(conn, addr):
     """Handle a single client connection."""
     global active_connections
     
-    #print(f"Client connected: {addr}")
+    print(f"Client connected: {addr}")
     
     with connections_lock:
         active_connections += 1
@@ -1528,8 +1530,8 @@ def handle_client(conn, addr):
                     with replicas_lock:
                         replicas[replica_id] = conn
                     
-                    print(f"Replica connected: {addr}, now in propagation phase")
-                    print(f"Replica {replica_id} registered for command propagation")
+                    print(f"Replica connected and registered: {addr}")
+                    print(f"Replica {replica_id} is now ready to receive commands")
                     
                     # Keep reading from this connection to listen for any commands
                     # (The replica is now in an idle state, waiting to receive commands)
@@ -1710,6 +1712,7 @@ def handle_client(conn, addr):
                     except:
                         pass
                     del replicas[replica_id]
+                    print(f"Replica {replica_id} disconnected")
         
         print(f"Client disconnected: {addr}")
 
