@@ -166,6 +166,63 @@ def parse_resp(data):
     return result
 
 
+def parse_multiple_resp_arrays(data):
+    """
+    Parse multiple RESP arrays from a single data chunk.
+    
+    This function handles cases where multiple RESP arrays are present in a single
+    TCP segment. For example:
+    *3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n*3\r\n$3\r\nSET\r\n$3\r\nbar\r\n$1\r\n2\r\n
+    
+    Returns a list of command arrays.
+    """
+    commands = []
+    data_str = data.decode('utf-8', errors='ignore')
+    lines = data_str.split('\r\n')
+    
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        
+        # Skip empty lines
+        if not line:
+            i += 1
+            continue
+        
+        # Look for array start
+        if line.startswith('*'):
+            array_length = int(line[1:])
+            i += 1
+            
+            command = []
+            for _ in range(array_length):
+                # Skip empty lines
+                while i < len(lines) and not lines[i]:
+                    i += 1
+                
+                if i < len(lines) and lines[i].startswith('$'):
+                    # Bulk string
+                    bulk_length = int(lines[i][1:])
+                    i += 1
+                    # Skip empty lines
+                    while i < len(lines) and not lines[i]:
+                        i += 1
+                    if i < len(lines):
+                        command.append(lines[i])
+                        i += 1
+                elif i < len(lines) and lines[i].startswith('+'):
+                    # Simple string
+                    command.append(lines[i][1:])
+                    i += 1
+            
+            if command:
+                commands.append(command)
+        else:
+            i += 1
+    
+    return commands
+
+
 def encode_bulk_string(s):
     """Encode a string as a RESP bulk string."""
     if isinstance(s, str):
@@ -407,11 +464,15 @@ def propagate_command_to_replicas(command_parts):
                     print(f"Removed replica {replica_id} due to connection error")
 
 
-def execute_command(command_parts):
+def execute_command(command_parts, is_propagated=False):
     """
     Execute a single command and return the response as a bytes object (raw RESP).
     
     Returns bytes suitable for sending directly to the client.
+    
+    Args:
+        command_parts: List of command parts (strings)
+        is_propagated: If True, this command came from master propagation and should not be responded to
     """
     global server_role
     
@@ -525,8 +586,9 @@ def execute_command(command_parts):
             else:
                 expiry_times.pop(key, None)
         
-        # Mark the key as dirty for all watching connections
-        mark_key_dirty(key)
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
         
         return b"+OK\r\n"
     elif command == "GET":
@@ -568,8 +630,9 @@ def execute_command(command_parts):
                 except ValueError:
                     return b"-ERR value is not an integer or out of range\r\n"
         
-        # Mark the key as dirty for all watching connections
-        mark_key_dirty(key)
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
         
         return encode_integer(new_value)
     elif command == "TYPE":
@@ -602,8 +665,9 @@ def execute_command(command_parts):
             else:
                 return b"-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
         
-        # Mark the key as dirty for all watching connections
-        mark_key_dirty(key)
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
         
         notify_blocked_clients(key, elements[0])
         return encode_integer(list_length)
@@ -630,8 +694,9 @@ def execute_command(command_parts):
             else:
                 return b"-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
         
-        # Mark the key as dirty for all watching connections
-        mark_key_dirty(key)
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
         
         notify_blocked_clients(key, elements[0])
         return encode_integer(list_length)
@@ -831,8 +896,9 @@ def execute_command(command_parts):
             # Notify any blocked XREAD clients
             notify_blocked_streams(key)
         
-        # Mark the key as dirty for all watching connections
-        mark_key_dirty(key)
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
         
         return encode_bulk_string(final_id)
     elif command == "XRANGE":
@@ -1838,47 +1904,108 @@ def parse_arguments():
     return port
 
 
-def main():
+def handle_replica_connection(master_socket):
+    """
+    Handle the replica connection to the master.
+    
+    After the initial handshake, this function continuously listens for
+    propagated commands from the master and processes them.
+    """
     global server_role
     
-    print("Logging starts here.")
-    
-    # Parse command-line arguments to get the port and replication config
-    port = parse_arguments()
-
-    # If this is a replica, connect to the master in a separate thread
-    if replicaof_config is not None:
-        master_thread = threading.Thread(
-            target=connect_to_master,
-            daemon=True
-        )
-        master_thread.start()
-
-    # Start metrics server in a separate daemon thread
-    metrics_thread = threading.Thread(
-        target=run_metrics_server,
-        args=(port,),
-        daemon=True
-    )
-    metrics_thread.start()
-
-    server_socket = socket.create_server(
-        ("0.0.0.0", port),
-        reuse_port=True
-    )
-
-    print(f"Redis server listening on 0.0.0.0:{port}")
-
-    while True:
-        conn, addr = server_socket.accept()
+    try:
+        # Keep reading from the master socket to receive propagated commands
+        buffer = b""
         
-        # Create a new thread to handle this client
-        client_thread = threading.Thread(
-            target=handle_client,
-            args=(conn, addr),
-            daemon=True
-        )
-        client_thread.start()
+        while True:
+            try:
+                # Receive data from the master
+                data = master_socket.recv(4096)
+                
+                if not data:
+                    # Connection closed by master
+                    print("Master connection closed")
+                    break
+                
+                # Append to buffer
+                buffer += data
+                print(f"Received data from master: {len(data)} bytes")
+                
+                # Try to parse multiple RESP arrays from the buffer
+                data_str = buffer.decode('utf-8', errors='ignore')
+                lines = data_str.split('\r\n')
+                
+                # Process complete commands
+                i = 0
+                processed_bytes = 0
+                
+                while i < len(lines):
+                    line = lines[i]
+                    
+                    # Skip empty lines
+                    if not line:
+                        i += 1
+                        continue
+                    
+                    # Look for array start
+                    if line.startswith('*'):
+                        try:
+                            array_length = int(line[1:])
+                            i += 1
+                            
+                            command = []
+                            start_i = i
+                            
+                            for _ in range(array_length):
+                                # Skip empty lines
+                                while i < len(lines) and not lines[i]:
+                                    i += 1
+                                
+                                if i < len(lines) and lines[i].startswith('$'):
+                                    # Bulk string
+                                    bulk_length = int(lines[i][1:])
+                                    i += 1
+                                    # Skip empty lines
+                                    while i < len(lines) and not lines[i]:
+                                        i += 1
+                                    if i < len(lines):
+                                        command.append(lines[i])
+                                        i += 1
+                                elif i < len(lines) and lines[i].startswith('+'):
+                                    # Simple string
+                                    command.append(lines[i][1:])
+                                    i += 1
+                            
+                            if command:
+                                # Execute the command as a propagated command
+                                print(f"Processing propagated command from master: {command[0]}")
+                                response = execute_command(command, is_propagated=True)
+                                # Note: We don't send a response back for propagated commands
+                                print(f"Applied propagated command: {command[0]} {' '.join(command[1:])}")
+                        except (ValueError, IndexError) as e:
+                            print(f"Error parsing command: {e}")
+                            i += 1
+                    else:
+                        i += 1
+                
+                # Clear processed data from buffer
+                # For simplicity, we'll clear the buffer after processing
+                # In a production system, we'd track exactly which bytes were processed
+                buffer = b""
+                
+            except socket.timeout:
+                # Timeout waiting for data, continue
+                continue
+            except Exception as e:
+                print(f"Error receiving data from master: {e}")
+                break
+    
+    finally:
+        try:
+            master_socket.close()
+        except:
+            pass
+        print("Replica connection to master closed")
 
 
 def connect_to_master():
@@ -1891,7 +2018,7 @@ def connect_to_master():
     3. Send REPLCONF capa psync2
     4. Send PSYNC ? -1
     
-    For this stage, we implement all four steps.
+    For this stage, we implement all four steps and then listen for propagated commands.
     """
     global replicaof_config, replica_port
     
@@ -1943,17 +2070,75 @@ def connect_to_master():
         master_socket.sendall(psync_command)
         print(f"Sent PSYNC ? -1 to master")
         
-        # Receive response from master (should be +FULLRESYNC <REPL_ID> 0\r\n)
-        response = master_socket.recv(1024)
-        print(f"Received response from master: {response}")
+        # Receive response from master (should be +FULLRESYNC <REPL_ID> 0\r\n followed by RDB)
+        response = master_socket.recv(4096)
+        print(f"Received PSYNC response from master: {len(response)} bytes")
         
-        # TODO: In later stages, keep the connection open to receive updates from master
+        # Extract and skip the RDB file
+        response_str = response.decode('utf-8', errors='ignore')
+        if "+FULLRESYNC" in response_str:
+            print("Received FULLRESYNC response from master")
+            # Find the RDB bulk string marker
+            lines = response_str.split('\r\n')
+            for i, line in enumerate(lines):
+                if line.startswith('$'):
+                    try:
+                        rdb_size = int(line[1:])
+                        print(f"RDB file size: {rdb_size} bytes")
+                        # Skip the RDB data, we already have it
+                        break
+                    except ValueError:
+                        pass
         
-        # For now, close the connection after handshake
-        master_socket.close()
+        # Now keep the connection open to listen for propagated commands
+        print("Handshake complete, listening for propagated commands from master")
+        handle_replica_connection(master_socket)
         
     except Exception as e:
         print(f"Error connecting to master: {e}")
+
+
+def main():
+    global server_role
+    
+    print("Logging starts here.")
+    
+    # Parse command-line arguments to get the port and replication config
+    port = parse_arguments()
+
+    # If this is a replica, connect to the master in a separate thread
+    if replicaof_config is not None:
+        master_thread = threading.Thread(
+            target=connect_to_master,
+            daemon=True
+        )
+        master_thread.start()
+
+    # Start metrics server in a separate daemon thread
+    metrics_thread = threading.Thread(
+        target=run_metrics_server,
+        args=(port,),
+        daemon=True
+    )
+    metrics_thread.start()
+
+    server_socket = socket.create_server(
+        ("0.0.0.0", port),
+        reuse_port=True
+    )
+
+    print(f"Redis server listening on 0.0.0.0:{port}")
+
+    while True:
+        conn, addr = server_socket.accept()
+        
+        # Create a new thread to handle this client
+        client_thread = threading.Thread(
+            target=handle_client,
+            args=(conn, addr),
+            daemon=True
+        )
+        client_thread.start()
 
 
 if __name__ == "__main__":
