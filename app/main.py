@@ -1599,15 +1599,14 @@ def handle_client(conn, addr):
                     print(f"Replica connected and registered: {addr}")
                     print(f"Replica {replica_id} is now ready to receive commands")
                     
-                    # Keep reading from this connection to listen for any commands
-                    # (The replica is now in an idle state, waiting to receive commands)
-                    # We'll continue the loop to keep the connection open
+                    # Keep reading from this connection to listen for GETACK responses and ACKs
+                    # For replicas, we just keep the connection open
+                    # and the master will send commands to it
                     while True:
                         try:
                             # Try to receive more data from the replica
                             # This will block until more data is received
                             # For replicas, we just keep the connection open
-                            # and the master will send commands to it
                             data = conn.recv(1024)
                             if not data:
                                 # Connection closed
@@ -1904,17 +1903,102 @@ def parse_arguments():
     return port
 
 
+def parse_commands_from_buffer(buffer):
+    """
+    Parse one or more complete RESP commands from a buffer.
+    
+    Returns: (commands_list, remaining_buffer)
+    where commands_list is a list of parsed command arrays
+    and remaining_buffer is the unparsed part
+    """
+    commands = []
+    
+    # Try to parse as much as we can
+    buffer_str = buffer.decode('utf-8', errors='ignore')
+    lines = buffer_str.split('\r\n')
+    
+    consumed_chars = 0
+    i = 0
+    
+    while i < len(lines):
+        line = lines[i]
+        
+        # Skip empty lines
+        if not line:
+            i += 1
+            continue
+        
+        # Look for array start
+        if line.startswith('*'):
+            try:
+                array_length = int(line[1:])
+                start_i = i
+                i += 1
+                
+                command = []
+                for _ in range(array_length):
+                    # Skip empty lines
+                    while i < len(lines) and not lines[i]:
+                        i += 1
+                    
+                    if i >= len(lines):
+                        # Incomplete command, return what we have so far
+                        return commands, buffer
+                    
+                    if lines[i].startswith('$'):
+                        # Bulk string
+                        try:
+                            bulk_length = int(lines[i][1:])
+                        except ValueError:
+                            i += 1
+                            continue
+                        
+                        i += 1
+                        # Skip empty lines
+                        while i < len(lines) and not lines[i]:
+                            i += 1
+                        
+                        if i >= len(lines):
+                            # Incomplete command
+                            return commands, buffer
+                        
+                        command.append(lines[i])
+                        i += 1
+                    elif lines[i].startswith('+'):
+                        # Simple string
+                        command.append(lines[i][1:])
+                        i += 1
+                
+                if command:
+                    commands.append(command)
+            except ValueError:
+                i += 1
+        else:
+            i += 1
+    
+    # Reconstruct remaining buffer from unparsed lines
+    if i < len(lines):
+        remaining_str = '\r\n'.join(lines[i:])
+        remaining_buffer = remaining_str.encode('utf-8')
+    else:
+        remaining_buffer = b""
+    
+    return commands, remaining_buffer
+
+
 def handle_replica_connection(master_socket):
     """
     Handle the replica connection to the master.
     
     After the initial handshake, this function continuously listens for
-    propagated commands from the master and processes them.
+    propagated commands and REPLCONF GETACK commands from the master.
+    
+    When REPLCONF GETACK * is received, responds with REPLCONF ACK 0
+    (offset hardcoded to 0 for this stage).
     """
     global server_role
     
     try:
-        # Keep reading from the master socket to receive propagated commands
         buffer = b""
         
         while True:
@@ -1927,77 +2011,31 @@ def handle_replica_connection(master_socket):
                     print("Master connection closed")
                     break
                 
-                # Append to buffer
                 buffer += data
-                print(f"Received data from master: {len(data)} bytes")
                 
-                # Try to parse multiple RESP arrays from the buffer
-                data_str = buffer.decode('utf-8', errors='ignore')
-                lines = data_str.split('\r\n')
+                # Parse all complete commands from the buffer
+                commands, buffer = parse_commands_from_buffer(buffer)
                 
-                # Process complete commands
-                i = 0
-                processed_bytes = 0
-                
-                while i < len(lines):
-                    line = lines[i]
+                for command in commands:
+                    command_upper = command[0].upper() if command else ""
+                    print(f"Received command from master: {command_upper}")
                     
-                    # Skip empty lines
-                    if not line:
-                        i += 1
-                        continue
-                    
-                    # Look for array start
-                    if line.startswith('*'):
-                        try:
-                            array_length = int(line[1:])
-                            i += 1
-                            
-                            command = []
-                            start_i = i
-                            
-                            for _ in range(array_length):
-                                # Skip empty lines
-                                while i < len(lines) and not lines[i]:
-                                    i += 1
-                                
-                                if i < len(lines) and lines[i].startswith('$'):
-                                    # Bulk string
-                                    bulk_length = int(lines[i][1:])
-                                    i += 1
-                                    # Skip empty lines
-                                    while i < len(lines) and not lines[i]:
-                                        i += 1
-                                    if i < len(lines):
-                                        command.append(lines[i])
-                                        i += 1
-                                elif i < len(lines) and lines[i].startswith('+'):
-                                    # Simple string
-                                    command.append(lines[i][1:])
-                                    i += 1
-                            
-                            if command:
-                                # Execute the command as a propagated command
-                                print(f"Processing propagated command from master: {command[0]}")
-                                response = execute_command(command, is_propagated=True)
-                                # Note: We don't send a response back for propagated commands
-                                print(f"Applied propagated command: {command[0]} {' '.join(command[1:])}")
-                        except (ValueError, IndexError) as e:
-                            print(f"Error parsing command: {e}")
-                            i += 1
+                    # Check if this is REPLCONF GETACK command
+                    if command_upper == "REPLCONF" and len(command) >= 2 and command[1].upper() == "GETACK":
+                        # Respond with REPLCONF ACK 0
+                        ack_response = encode_array(["REPLCONF", "ACK", "0"])
+                        master_socket.sendall(ack_response)
+                        print(f"Sent REPLCONF ACK 0 to master")
                     else:
-                        i += 1
-                
-                # Clear processed data from buffer
-                # For simplicity, we'll clear the buffer after processing
-                # In a production system, we'd track exactly which bytes were processed
-                buffer = b""
+                        # For other commands, execute them silently (no response)
+                        response = execute_command(command, is_propagated=True)
+                        print(f"Applied propagated command: {command_upper}")
                 
             except socket.timeout:
                 # Timeout waiting for data, continue
                 continue
-            except Exception as e:
-                print(f"Error receiving data from master: {e}")
+            except (socket.error, BrokenPipeError) as e:
+                print(f"Master connection error: {e}")
                 break
     
     finally:
@@ -2018,7 +2056,8 @@ def connect_to_master():
     3. Send REPLCONF capa psync2
     4. Send PSYNC ? -1
     
-    For this stage, we implement all four steps and then listen for propagated commands.
+    For this stage, we implement all four steps and then listen for propagated commands
+    and respond to REPLCONF GETACK commands.
     """
     global replicaof_config, replica_port
     
@@ -2035,7 +2074,6 @@ def connect_to_master():
         print(f"Connected to master at {master_host}:{master_port}")
         
         # Step 1: Send PING command as RESP array
-        # Format: *1\r\n$4\r\nPING\r\n
         ping_command = encode_array(["PING"])
         master_socket.sendall(ping_command)
         print(f"Sent PING command to master")
@@ -2045,7 +2083,6 @@ def connect_to_master():
         print(f"Received response from master: {response}")
         
         # Step 2: Send REPLCONF listening-port <PORT>
-        # Format: *3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n6380\r\n
         replconf_port_command = encode_array(["REPLCONF", "listening-port", str(replica_port)])
         master_socket.sendall(replconf_port_command)
         print(f"Sent REPLCONF listening-port {replica_port} to master")
@@ -2055,7 +2092,6 @@ def connect_to_master():
         print(f"Received response from master: {response}")
         
         # Step 3: Send REPLCONF capa psync2
-        # Format: *3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n
         replconf_capa_command = encode_array(["REPLCONF", "capa", "psync2"])
         master_socket.sendall(replconf_capa_command)
         print(f"Sent REPLCONF capa psync2 to master")
@@ -2065,7 +2101,6 @@ def connect_to_master():
         print(f"Received response from master: {response}")
         
         # Step 4: Send PSYNC ? -1
-        # Format: *3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n
         psync_command = encode_array(["PSYNC", "?", "-1"])
         master_socket.sendall(psync_command)
         print(f"Sent PSYNC ? -1 to master")
@@ -2078,20 +2113,18 @@ def connect_to_master():
         response_str = response.decode('utf-8', errors='ignore')
         if "+FULLRESYNC" in response_str:
             print("Received FULLRESYNC response from master")
-            # Find the RDB bulk string marker
             lines = response_str.split('\r\n')
-            for i, line in enumerate(lines):
+            for line in lines:
                 if line.startswith('$'):
                     try:
                         rdb_size = int(line[1:])
                         print(f"RDB file size: {rdb_size} bytes")
-                        # Skip the RDB data, we already have it
                         break
                     except ValueError:
                         pass
         
-        # Now keep the connection open to listen for propagated commands
-        print("Handshake complete, listening for propagated commands from master")
+        # Now keep the connection open to listen for propagated commands and ACK requests
+        print("Handshake complete, listening for propagated commands and ACK requests from master")
         handle_replica_connection(master_socket)
         
     except Exception as e:
