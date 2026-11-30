@@ -322,6 +322,17 @@ def execute_command(command_parts):
         # For now, we simply respond with +OK for any REPLCONF command
         # In this stage, we safely ignore the arguments
         return b"+OK\r\n"
+    elif command == "PSYNC":
+        # Handle PSYNC command from replica
+        # Expected format: PSYNC ? -1 (or other replication ID and offset)
+        # Response: +FULLRESYNC <REPL_ID> 0\r\n
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'psync' command")
+        
+        # For this stage, we respond with FULLRESYNC regardless of the arguments
+        # In reality, we would use the provided replication ID and offset
+        response = f"+FULLRESYNC {master_replid} 0\r\n"
+        return response.encode('utf-8')
     elif command == "INFO":
         # INFO command with optional section argument
         section = "all"  # Default section
