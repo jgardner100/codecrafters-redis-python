@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 import sys
+import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -52,6 +53,54 @@ master_repl_offset = 0  # Replication offset starts at 0
 
 # Replica listening port (to be set when --port is parsed)
 replica_port = 6379
+
+# Empty RDB file (binary representation)
+# This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
+# Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
+def get_empty_rdb_binary():
+    """
+    Get the binary content of an empty RDB file.
+    
+    A valid RDB file structure:
+    - Bytes 0-4: Magic string "REDIS"
+    - Bytes 5-8: Version number "0009"
+    - Bytes 9+: Database content (empty in this case)
+    - Last byte: 0xFF (EOF marker)
+    - Last 8 bytes: CRC64 checksum (8 bytes)
+    
+    Returns the binary content that can be sent to the replica.
+    """
+    # Build the RDB file manually
+    rdb = bytearray()
+    
+    # Add header: "REDIS"
+    rdb.extend(b'REDIS')
+    
+    # Add version: "0009"
+    rdb.extend(b'0009')
+    
+    # Add EOF marker (0xFF)
+    rdb.append(0xFF)
+    
+    # Add 8-byte CRC64 checksum (all zeros for minimal valid file)
+    rdb.extend(bytes(8))
+    
+    return bytes(rdb)
+
+
+def encode_rdb_file_response(rdb_binary):
+    """
+    Encode an RDB file response in RESP format.
+    
+    Format: $<length>\r\n<binary_contents>
+    
+    Note: This is NOT a standard RESP bulk string as it doesn't have \r\n at the end.
+    """
+    # Build the response: $<length>\r\n followed by the binary content
+    response = f"${len(rdb_binary)}\r\n".encode('utf-8')
+    response += rdb_binary
+    
+    return response
 
 
 def parse_resp(data):
@@ -325,14 +374,23 @@ def execute_command(command_parts):
     elif command == "PSYNC":
         # Handle PSYNC command from replica
         # Expected format: PSYNC ? -1 (or other replication ID and offset)
-        # Response: +FULLRESYNC <REPL_ID> 0\r\n
+        # Response: +FULLRESYNC <REPL_ID> 0\r\n followed by RDB file
         if len(command_parts) < 3:
             return encode_error("ERR wrong number of arguments for 'psync' command")
         
         # For this stage, we respond with FULLRESYNC regardless of the arguments
         # In reality, we would use the provided replication ID and offset
-        response = f"+FULLRESYNC {master_replid} 0\r\n"
-        return response.encode('utf-8')
+        # Send FULLRESYNC response first
+        response = f"+FULLRESYNC {master_replid} 0\r\n".encode('utf-8')
+        
+        # Then send the empty RDB file
+        rdb_binary = get_empty_rdb_binary()
+        rdb_response = encode_rdb_file_response(rdb_binary)
+        
+        # Combine both responses
+        response += rdb_response
+        
+        return response
     elif command == "INFO":
         # INFO command with optional section argument
         section = "all"  # Default section
