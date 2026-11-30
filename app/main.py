@@ -54,6 +54,11 @@ master_repl_offset = 0  # Replication offset starts at 0
 # Replica listening port (to be set when --port is parsed)
 replica_port = 6379
 
+# Dictionary to track replica connections (only used by master)
+# Format: {replica_id: socket}
+replicas = {}
+replicas_lock = threading.Lock()
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -346,6 +351,60 @@ def mark_key_dirty(key):
                     dirty_watched_keys.setdefault(conn_id, set()).add(key)
 
 
+def is_write_command(command):
+    """
+    Determine if a command is a write command that should be propagated to replicas.
+    
+    Write commands are those that modify the dataset, such as SET, DEL, INCR, etc.
+    Read-only commands like GET, PING, ECHO are not propagated.
+    """
+    write_commands = {
+        "SET", "GET", "INCR", "DECR", "DEL", "APPEND", "INCRBYFLOAT",
+        "RPUSH", "LPUSH", "RPOP", "LPOP", "LSET", "LTRIM",
+        "SADD", "SREM", "SPOP",
+        "HSET", "HDEL", "HINCRBY", "HINCRBYFLOAT",
+        "ZADD", "ZREM", "ZINCRBY",
+        "XADD", "XDEL", "XTRIM",
+        "FLUSHDB", "FLUSHALL", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST"
+    }
+    return command in write_commands
+
+
+def propagate_command_to_replicas(command_parts):
+    """
+    Propagate a write command to all connected replicas.
+    
+    Sends the command as a RESP array to each replica over their replication connection.
+    If a send fails, the replica connection is closed and removed from the registry.
+    """
+    command_encoded = encode_array(command_parts)
+    
+    with replicas_lock:
+        # Make a copy of replica list to avoid holding the lock too long
+        replica_list = list(replicas.items())
+    
+    # Send to each replica
+    disconnected_replicas = []
+    for replica_id, replica_socket in replica_list:
+        try:
+            replica_socket.sendall(command_encoded)
+        except (socket.error, BrokenPipeError) as e:
+            # Connection failed, mark for removal
+            print(f"Failed to send command to replica {replica_id}: {e}")
+            disconnected_replicas.append(replica_id)
+    
+    # Remove disconnected replicas
+    if disconnected_replicas:
+        with replicas_lock:
+            for replica_id in disconnected_replicas:
+                if replica_id in replicas:
+                    try:
+                        replicas[replica_id].close()
+                    except:
+                        pass
+                    del replicas[replica_id]
+
+
 def execute_command(command_parts):
     """
     Execute a single command and return the response as a bytes object (raw RESP).
@@ -358,6 +417,11 @@ def execute_command(command_parts):
         return encode_error("ERR empty command")
     
     command = command_parts[0].upper()
+    
+    # Check if this is a write command and propagate if on master
+    if server_role == "master" and is_write_command(command):
+        # Propagate to replicas asynchronously
+        propagate_command_to_replicas(command_parts)
     
     if command == "PING":
         return b"+PONG\r\n"
@@ -1404,81 +1468,6 @@ def is_stream_id_valid(new_id_str, last_id_str=None):
     return True, None, new_id_str
 
 
-def connect_to_master():
-    """
-    Connect to the master server and perform the initial handshake.
-    
-    The handshake consists of:
-    1. Send PING command as RESP array
-    2. Send REPLCONF listening-port <PORT>
-    3. Send REPLCONF capa psync2
-    4. Send PSYNC ? -1
-    
-    For this stage, we implement all four steps.
-    """
-    global replicaof_config, replica_port
-    
-    if replicaof_config is None:
-        return  # Not a replica, skip master connection
-    
-    master_host, master_port = replicaof_config
-    
-    try:
-        # Connect to the master
-        master_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        master_socket.connect((master_host, master_port))
-        
-        print(f"Connected to master at {master_host}:{master_port}")
-        
-        # Step 1: Send PING command as RESP array
-        # Format: *1\r\n$4\r\nPING\r\n
-        ping_command = encode_array(["PING"])
-        master_socket.sendall(ping_command)
-        print(f"Sent PING command to master")
-        
-        # Receive response from master
-        response = master_socket.recv(1024)
-        print(f"Received response from master: {response}")
-        
-        # Step 2: Send REPLCONF listening-port <PORT>
-        # Format: *3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n6380\r\n
-        replconf_port_command = encode_array(["REPLCONF", "listening-port", str(replica_port)])
-        master_socket.sendall(replconf_port_command)
-        print(f"Sent REPLCONF listening-port {replica_port} to master")
-        
-        # Receive response from master (should be +OK\r\n)
-        response = master_socket.recv(1024)
-        print(f"Received response from master: {response}")
-        
-        # Step 3: Send REPLCONF capa psync2
-        # Format: *3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n
-        replconf_capa_command = encode_array(["REPLCONF", "capa", "psync2"])
-        master_socket.sendall(replconf_capa_command)
-        print(f"Sent REPLCONF capa psync2 to master")
-        
-        # Receive response from master (should be +OK\r\n)
-        response = master_socket.recv(1024)
-        print(f"Received response from master: {response}")
-        
-        # Step 4: Send PSYNC ? -1
-        # Format: *3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n
-        psync_command = encode_array(["PSYNC", "?", "-1"])
-        master_socket.sendall(psync_command)
-        print(f"Sent PSYNC ? -1 to master")
-        
-        # Receive response from master (should be +FULLRESYNC <REPL_ID> 0\r\n)
-        response = master_socket.recv(1024)
-        print(f"Received response from master: {response}")
-        
-        # TODO: In later stages, keep the connection open to receive updates from master
-        
-        # For now, close the connection after handshake
-        master_socket.close()
-        
-    except Exception as e:
-        print(f"Error connecting to master: {e}")
-
-
 def handle_client(conn, addr):
     """Handle a single client connection."""
     global active_connections
@@ -1504,6 +1493,9 @@ def handle_client(conn, addr):
     with dirty_watched_keys_lock:
         dirty_watched_keys[conn_id] = set()
     
+    is_replica_connection = False
+    replica_id = None
+    
     try:
         with conn:
             while True:
@@ -1520,6 +1512,45 @@ def handle_client(conn, addr):
                 
                 # Get the command (case-insensitive)
                 command = command_parts[0].upper()
+                
+                # Check if this is a PSYNC command from a replica
+                # This indicates the start of a replication connection
+                if command == "PSYNC":
+                    # Execute PSYNC to send RDB file and FULLRESYNC response
+                    response = execute_command(command_parts)
+                    conn.sendall(response)
+                    
+                    # Mark this as a replica connection
+                    is_replica_connection = True
+                    replica_id = addr
+                    
+                    # Register this replica connection in a way that keeps it open
+                    with replicas_lock:
+                        replicas[replica_id] = conn
+                    
+                    print(f"Replica connected: {addr}, now in propagation phase")
+                    print(f"Replica {replica_id} registered for command propagation")
+                    
+                    # Keep reading from this connection to listen for any commands
+                    # (The replica is now in an idle state, waiting to receive commands)
+                    # We'll continue the loop to keep the connection open
+                    while True:
+                        try:
+                            # Try to receive more data from the replica
+                            # This will block until more data is received
+                            # For replicas, we just keep the connection open
+                            # and the master will send commands to it
+                            data = conn.recv(1024)
+                            if not data:
+                                # Connection closed
+                                break
+                            # For now, we ignore any data from the replica during propagation
+                            # In a real Redis implementation, we might handle ACKs here
+                        except (socket.error, BrokenPipeError):
+                            # Connection error
+                            break
+                    # Exit the loop when replica disconnects
+                    break
                 
                 # Check if we're in a transaction
                 with transaction_states_lock:
@@ -1669,6 +1700,16 @@ def handle_client(conn, addr):
         # Clean up dirty watched keys for this connection
         with dirty_watched_keys_lock:
             dirty_watched_keys.pop(conn_id, None)
+        
+        # Clean up replica connection if it was a replica
+        if is_replica_connection and replica_id is not None:
+            with replicas_lock:
+                if replica_id in replicas:
+                    try:
+                        replicas[replica_id].close()
+                    except:
+                        pass
+                    del replicas[replica_id]
         
         print(f"Client disconnected: {addr}")
 
@@ -1835,6 +1876,81 @@ def main():
             daemon=True
         )
         client_thread.start()
+
+
+def connect_to_master():
+    """
+    Connect to the master server and perform the initial handshake.
+    
+    The handshake consists of:
+    1. Send PING command as RESP array
+    2. Send REPLCONF listening-port <PORT>
+    3. Send REPLCONF capa psync2
+    4. Send PSYNC ? -1
+    
+    For this stage, we implement all four steps.
+    """
+    global replicaof_config, replica_port
+    
+    if replicaof_config is None:
+        return  # Not a replica, skip master connection
+    
+    master_host, master_port = replicaof_config
+    
+    try:
+        # Connect to the master
+        master_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        master_socket.connect((master_host, master_port))
+        
+        print(f"Connected to master at {master_host}:{master_port}")
+        
+        # Step 1: Send PING command as RESP array
+        # Format: *1\r\n$4\r\nPING\r\n
+        ping_command = encode_array(["PING"])
+        master_socket.sendall(ping_command)
+        print(f"Sent PING command to master")
+        
+        # Receive response from master
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # Step 2: Send REPLCONF listening-port <PORT>
+        # Format: *3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n6380\r\n
+        replconf_port_command = encode_array(["REPLCONF", "listening-port", str(replica_port)])
+        master_socket.sendall(replconf_port_command)
+        print(f"Sent REPLCONF listening-port {replica_port} to master")
+        
+        # Receive response from master (should be +OK\r\n)
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # Step 3: Send REPLCONF capa psync2
+        # Format: *3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n
+        replconf_capa_command = encode_array(["REPLCONF", "capa", "psync2"])
+        master_socket.sendall(replconf_capa_command)
+        print(f"Sent REPLCONF capa psync2 to master")
+        
+        # Receive response from master (should be +OK\r\n)
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # Step 4: Send PSYNC ? -1
+        # Format: *3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n
+        psync_command = encode_array(["PSYNC", "?", "-1"])
+        master_socket.sendall(psync_command)
+        print(f"Sent PSYNC ? -1 to master")
+        
+        # Receive response from master (should be +FULLRESYNC <REPL_ID> 0\r\n)
+        response = master_socket.recv(1024)
+        print(f"Received response from master: {response}")
+        
+        # TODO: In later stages, keep the connection open to receive updates from master
+        
+        # For now, close the connection after handshake
+        master_socket.close()
+        
+    except Exception as e:
+        print(f"Error connecting to master: {e}")
 
 
 if __name__ == "__main__":
