@@ -2122,14 +2122,24 @@ def connect_to_master():
         # Set a timeout for the initial handshake
         master_socket.settimeout(5.0)
         
+        buffer = b""
+        remaining_buffer = b""
+        fullresync_received = False
+        fullresync_end_idx = None
+        rdb_size = None
+        rdb_consumed = False
+
+        # Set a timeout for the initial handshake
+        master_socket.settimeout(5.0)
+
         while not rdb_consumed:
             try:
                 chunk = master_socket.recv(4096)
                 if not chunk:
                     break
                 buffer += chunk
-                
-                # Look for FULLRESYNC line
+
+                # Step 1: Parse +FULLRESYNC line once
                 if not fullresync_received:
                     fullresync_line_end = buffer.find(b'\r\n')
                     if fullresync_line_end != -1:
@@ -2137,32 +2147,31 @@ def connect_to_master():
                         if fullresync_line.startswith('+FULLRESYNC'):
                             print("Received FULLRESYNC response from master")
                             fullresync_received = True
-                            # Look for the $ marker for RDB size in the rest of the buffer
-                            rest = buffer[fullresync_line_end + 2:]
-                            rdb_size_line_end = rest.find(b'\r\n')
-                            if rdb_size_line_end != -1:
-                                rdb_size_line = rest[:rdb_size_line_end].decode('utf-8')
-                                if rdb_size_line.startswith('$'):
-                                    try:
-                                        rdb_size = int(rdb_size_line[1:])
-                                        print(f"RDB file size: {rdb_size} bytes")
-                                        # Now we know RDB size, check if we have it all
-                                        rdb_data_start = rdb_size_line_end + 2
-                                        total_needed = fullresync_line_end + 2 + rdb_size_line_end + 2 + rdb_size
-                                        if len(buffer) >= total_needed:
-                                            # We have the complete RDB data
-                                            remaining_buffer = buffer[total_needed:]
-                                            print("Handshake complete, listening for propagated commands and ACK requests from master")
-                                            # Now handle the replica connection with remaining data
-                                            # We'll start listening for commands from the master
-                                            rdb_consumed = True
-                                    except ValueError:
-                                        pass
+                            fullresync_end_idx = fullresync_line_end + 2
+
+                # Step 2: Once FULLRESYNC is seen, check RDB $<len>\r\n and full RDB payload on every chunk
+                if fullresync_received and fullresync_end_idx is not None:
+                    rest = buffer[fullresync_end_idx:]
+                    rdb_size_line_end = rest.find(b'\r\n')
+                    if rdb_size_line_end != -1:
+                        rdb_size_line = rest[:rdb_size_line_end].decode('utf-8')
+                        if rdb_size_line.startswith('$'):
+                            try:
+                                if rdb_size is None:
+                                    rdb_size = int(rdb_size_line[1:])
+                                    print(f"RDB file size: {rdb_size} bytes")
+
+                                total_needed = fullresync_end_idx + rdb_size_line_end + 2 + rdb_size
+                                if len(buffer) >= total_needed:
+                                    remaining_buffer = buffer[total_needed:]
+                                    print("Handshake complete, listening for propagated commands and ACK requests from master")
+                                    rdb_consumed = True
+                            except ValueError:
+                                pass
             except socket.timeout:
-                # Timeout during handshake
                 print("Timeout waiting for master response during handshake")
                 break
-        
+
         if rdb_consumed:
             # Handshake successful, now listen for commands from master
             handle_replica_connection(master_socket, remaining_buffer)
