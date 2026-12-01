@@ -508,19 +508,15 @@ def execute_command(command_parts, is_propagated=False):
         except ValueError:
             return encode_error("ERR value is not an integer or out of range")
         
-        # For now, we only handle the simplest case: when numreplicas is 0
-        # In this case, we return 0 immediately (no replicas needed)
-        if numreplicas == 0:
-            return encode_integer(0)
-        
-        # For other cases, return the number of currently connected replicas
+        # Return the number of currently connected replicas
         # (In a later stage, we would wait for replicas to acknowledge)
         with replicas_lock:
             current_replicas = len(replicas)
         
-        # Return the minimum of numreplicas and current_replicas
-        # For now, return current_replicas (number of actually connected replicas)
-        return encode_integer(min(numreplicas, current_replicas))
+        # Return the actual number of connected replicas
+        # Even if numreplicas is greater or less than current_replicas,
+        # we return the number of connected replicas (since they're all in sync at offset 0)
+        return encode_integer(current_replicas)
     elif command == "REPLCONF":
         # As a master, we receive REPLCONF commands from replicas during handshake
         # As a replica, we also handle REPLCONF commands
