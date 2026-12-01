@@ -1913,84 +1913,6 @@ def parse_arguments():
     return port
 
 
-def handle_replica_connection(master_socket):
-    """
-    Handle the replica connection to the master after handshake.
-    
-    Listen for propagated commands and respond to REPLCONF GETACK requests.
-    """
-    global server_role
-    
-    try:
-        buffer = b""
-        
-        while True:
-            try:
-                # Receive data from the master
-                master_socket.settimeout(1.0)
-                data = master_socket.recv(4096)
-                
-                if not data:
-                    # Connection closed by master
-                    print("Master connection closed")
-                    break
-                
-                buffer += data
-                
-                # Parse all complete commands from the buffer
-                # We need to handle RESP arrays properly
-                while len(buffer) > 0:
-                    # Try to find a complete RESP command
-                    idx = parse_next_resp_command(buffer)
-                    if idx == -1:
-                        # Incomplete command, wait for more data
-                        break
-                    
-                    # Extract and parse the command
-                    command_data = buffer[:idx]
-                    command_parts = parse_resp(command_data)
-                    
-                    if command_parts and len(command_parts) > 0:
-                        command_upper = [c.upper() if isinstance(c, str) else c for c in command_parts]
-                        command_name = command_upper[0] if command_upper else ""
-                        
-                        print(f"Received command from master: {command_name}")
-                        
-                        # Check if this is REPLCONF GETACK command
-                        if (len(command_upper) >= 3 and 
-                            command_upper[0] == "REPLCONF" and 
-                            command_upper[1] == "GETACK"):
-                            # Respond with REPLCONF ACK and current offset
-                            ack_response = encode_array(["REPLCONF", "ACK", str(master_repl_offset)])
-                            try:
-                                master_socket.sendall(ack_response)
-                                print(f"Sent REPLCONF ACK {master_repl_offset} to master in response to REPLCONF GETACK")
-                            except (socket.error, BrokenPipeError) as e:
-                                print(f"Error sending ACK to master: {e}")
-                                break
-                        else:
-                            # For other commands, execute them silently (no response to master)
-                            response = execute_command(command_parts, is_propagated=True)
-                            print(f"Applied propagated command: {command_name}")
-                    
-                    # Remove the processed command from buffer
-                    buffer = buffer[idx:]
-                
-            except socket.timeout:
-                # Timeout waiting for data, continue
-                continue
-            except (socket.error, BrokenPipeError) as e:
-                print(f"Master connection error: {e}")
-                break
-    
-    finally:
-        try:
-            master_socket.close()
-        except:
-            pass
-        print("Replica connection to master closed")
-
-
 def parse_next_resp_command(buffer):
     """
     Parse and return the byte length of the next RESP command in the buffer.
@@ -2037,6 +1959,74 @@ def parse_next_resp_command(buffer):
         return pos
     except (ValueError, UnicodeDecodeError, IndexError):
         return -1
+
+
+def handle_replica_connection(master_socket, initial_buffer=b""):
+    """
+    Handle the replica connection to the master after handshake.
+
+    Listen for propagated commands and respond to REPLCONF GETACK requests.
+    """
+    global server_role
+
+    try:
+        buffer = initial_buffer
+        master_socket.settimeout(1.0)
+
+        while True:
+            try:
+                # Parse all complete commands currently in the buffer first
+                while len(buffer) > 0:
+                    idx = parse_next_resp_command(buffer)
+                    if idx == -1:
+                        # Incomplete command, wait for more data
+                        break
+
+                    command_data = buffer[:idx]
+                    command_parts = parse_resp(command_data)
+
+                    if command_parts and len(command_parts) > 0:
+                        command_upper = [c.upper() if isinstance(c, str) else c for c in command_parts]
+                        command_name = command_upper[0] if command_upper else ""
+
+                        print(f"Received command from master: {command_name}")
+
+                        if (len(command_upper) >= 3 and
+                            command_upper[0] == "REPLCONF" and
+                            command_upper[1] == "GETACK"):
+                            ack_response = encode_array(["REPLCONF", "ACK", str(master_repl_offset)])
+                            try:
+                                master_socket.sendall(ack_response)
+                                print(f"Sent REPLCONF ACK {master_repl_offset} to master in response to REPLCONF GETACK")
+                            except (socket.error, BrokenPipeError) as e:
+                                print(f"Error sending ACK to master: {e}")
+                                return
+                        else:
+                            execute_command(command_parts, is_propagated=True)
+                            print(f"Applied propagated command: {command_name}")
+
+                    buffer = buffer[idx:]
+
+                # Receive more data from the master
+                data = master_socket.recv(4096)
+                if not data:
+                    print("Master connection closed")
+                    break
+
+                buffer += data
+
+            except socket.timeout:
+                continue
+            except (socket.error, BrokenPipeError) as e:
+                print(f"Master connection error: {e}")
+                break
+
+    finally:
+        try:
+            master_socket.close()
+        except Exception:
+            pass
+        print("Replica connection to master closed")
 
 
 def connect_to_master():
@@ -2105,15 +2095,18 @@ def connect_to_master():
         rdb_size = None
         rdb_consumed = False
         
+        # Set a timeout for the initial handshake
+        master_socket.settimeout(5.0)
+        
         while not rdb_consumed:
-            chunk = master_socket.recv(4096)
-            if not chunk:
-                break
-            buffer += chunk
-            
-            # Look for FULLRESYNC line
-            if not fullresync_received:
-                try:
+            try:
+                chunk = master_socket.recv(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                
+                # Look for FULLRESYNC line
+                if not fullresync_received:
                     fullresync_line_end = buffer.find(b'\r\n')
                     if fullresync_line_end != -1:
                         fullresync_line = buffer[:fullresync_line_end].decode('utf-8')
@@ -2137,16 +2130,24 @@ def connect_to_master():
                                             remaining_buffer = buffer[total_needed:]
                                             print("Handshake complete, listening for propagated commands and ACK requests from master")
                                             # Now handle the replica connection with remaining data
-                                            # Temporarily set up buffer and start handling
-                                            master_socket.settimeout(1.0)
-                                            handle_replica_connection(master_socket)
+                                            # We'll start listening for commands from the master
                                             rdb_consumed = True
+                                            # Pass the socket and any remaining buffer to the connection handler
+                                            if remaining_buffer:
+                                                # If there's already data in the buffer, we could process it
+                                                # For now, we'll just ignore it and start fresh
+                                                pass
                                     except ValueError:
                                         pass
-                except (UnicodeDecodeError, ValueError):
-                    pass
+            except socket.timeout:
+                # Timeout during handshake
+                print("Timeout waiting for master response during handshake")
+                break
         
-        if not rdb_consumed:
+        if rdb_consumed:
+            # Handshake successful, now listen for commands from master
+            handle_replica_connection(master_socket, remaining_buffer)
+        else:
             print("Error: Failed to complete handshake with master")
         
     except Exception as e:
