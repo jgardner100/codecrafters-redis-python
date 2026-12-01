@@ -72,6 +72,10 @@ replica_acks_lock = threading.Lock()
 last_write_offset = 0
 last_write_offset_lock = threading.Lock()
 
+# RDB persistence configuration
+rdb_dir = ""  # Directory where RDB file is stored
+rdb_dbfilename = ""  # Name of the RDB file
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -548,6 +552,30 @@ def execute_command(command_parts, is_propagated=False):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
+    elif command == "CONFIG":
+        # CONFIG GET command
+        if len(command_parts) < 2:
+            return encode_error("ERR wrong number of arguments for 'config' command")
+        
+        subcommand = command_parts[1].upper()
+        
+        if subcommand == "GET":
+            if len(command_parts) < 3:
+                return encode_error("ERR wrong number of arguments for 'config|get' command")
+            
+            # Get the parameter name
+            param_name = command_parts[2].lower()
+            
+            # Return the requested parameter value
+            if param_name == "dir":
+                return encode_array(["dir", rdb_dir])
+            elif param_name == "dbfilename":
+                return encode_array(["dbfilename", rdb_dbfilename])
+            else:
+                # Unknown parameter, return empty array
+                return encode_array([])
+        else:
+            return encode_error("ERR Unknown subcommand or wrong number of arguments for 'config' command")
     elif command == "WAIT":
         # WAIT command implementation with support for propagated commands
         if len(command_parts) < 3:
@@ -2011,11 +2039,13 @@ def parse_arguments():
     Supports:
     --port <port_number>: Specify the port for the Redis server (default: 6379)
     --replicaof <host> <port>: Specify this server as a replica of another server
+    --dir <directory>: Specify the directory where RDB file is stored
+    --dbfilename <filename>: Specify the name of the RDB file
     
     Returns the port number.
-    Sets global server_role and replicaof_config based on arguments.
+    Sets global server_role, replicaof_config, rdb_dir, and rdb_dbfilename based on arguments.
     """
-    global server_role, replicaof_config, replica_port
+    global server_role, replicaof_config, replica_port, rdb_dir, rdb_dbfilename
     
     port = 6379  # Default port
     
@@ -2057,6 +2087,12 @@ def parse_arguments():
             except ValueError:
                 print(f"Error: Master port must be a valid integer, got {master_port_str}")
                 sys.exit(1)
+        elif arg == "--dir" and i + 1 < len(sys.argv):
+            rdb_dir = sys.argv[i + 1]
+            i += 2
+        elif arg == "--dbfilename" and i + 1 < len(sys.argv):
+            rdb_dbfilename = sys.argv[i + 1]
+            i += 2
         else:
             i += 1
     
