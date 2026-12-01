@@ -51,6 +51,10 @@ replicaof_config = None  # Will store (host, port) if this server is a replica
 master_replid = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"  # Hardcoded replication ID
 master_repl_offset = 0  # Replication offset starts at 0
 
+# Replica offset tracking - tracks bytes of commands processed by this replica
+replica_offset = 0
+replica_offset_lock = threading.Lock()
+
 # Replica listening port (to be set when --port is parsed)
 replica_port = 6379
 
@@ -499,8 +503,10 @@ def execute_command(command_parts, is_propagated=False):
         # For REPLCONF GETACK, we need to respond with REPLCONF ACK and the offset
         if len(command_parts) >= 3 and command_parts[1].upper() == "GETACK":
             # This is a REPLCONF GETACK request
-            # Respond with REPLCONF ACK and the current replication offset
-            return encode_array(["REPLCONF", "ACK", str(master_repl_offset)])
+            # Respond with REPLCONF ACK and the current replica offset
+            with replica_offset_lock:
+                current_offset = replica_offset
+            return encode_array(["REPLCONF", "ACK", str(current_offset)])
         else:
             # For other REPLCONF commands, just respond with +OK
             return b"+OK\r\n"
@@ -1966,9 +1972,11 @@ def handle_replica_connection(master_socket, initial_buffer=b""):
     Handle the replica connection to the master after handshake.
 
     Listen for propagated commands and respond to REPLCONF GETACK requests.
+    
+    Track the byte length of each command processed and update replica_offset accordingly.
     """
-    global server_role
-
+    global replica_offset
+    
     try:
         buffer = initial_buffer
         master_socket.settimeout(1.0)
@@ -1982,6 +1990,7 @@ def handle_replica_connection(master_socket, initial_buffer=b""):
                         # Incomplete command, wait for more data
                         break
 
+                    # Extract the command bytes
                     command_data = buffer[:idx]
                     command_parts = parse_resp(command_data)
 
@@ -1994,17 +2003,32 @@ def handle_replica_connection(master_socket, initial_buffer=b""):
                         if (len(command_upper) >= 3 and
                             command_upper[0] == "REPLCONF" and
                             command_upper[1] == "GETACK"):
-                            ack_response = encode_array(["REPLCONF", "ACK", str(master_repl_offset)])
+                            # Report the offset of commands processed *before* this GETACK
+                            with replica_offset_lock:
+                                current_offset = replica_offset
+
+                            ack_response = encode_array(["REPLCONF", "ACK", str(current_offset)])
                             try:
                                 master_socket.sendall(ack_response)
-                                print(f"Sent REPLCONF ACK {master_repl_offset} to master in response to REPLCONF GETACK")
+                                print(f"Sent REPLCONF ACK {current_offset} to master in response to REPLCONF GETACK")
                             except (socket.error, BrokenPipeError) as e:
                                 print(f"Error sending ACK to master: {e}")
                                 return
+
+                            # Include GETACK's bytes in the offset *after* replying
+                            with replica_offset_lock:
+                                replica_offset += len(command_data)
+                            print(f"Updated replica offset to {replica_offset} after processing {command_name}")
                         else:
+                            # Execute the command
                             execute_command(command_parts, is_propagated=True)
                             print(f"Applied propagated command: {command_name}")
 
+                            with replica_offset_lock:
+                                replica_offset += len(command_data)
+                            print(f"Updated replica offset to {replica_offset} after processing {command_name}")
+
+                    # Remove the processed command from the buffer
                     buffer = buffer[idx:]
 
                 # Receive more data from the master
@@ -2132,11 +2156,6 @@ def connect_to_master():
                                             # Now handle the replica connection with remaining data
                                             # We'll start listening for commands from the master
                                             rdb_consumed = True
-                                            # Pass the socket and any remaining buffer to the connection handler
-                                            if remaining_buffer:
-                                                # If there's already data in the buffer, we could process it
-                                                # For now, we'll just ignore it and start fresh
-                                                pass
                                     except ValueError:
                                         pass
             except socket.timeout:
