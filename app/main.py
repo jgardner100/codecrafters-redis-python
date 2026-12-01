@@ -497,6 +497,30 @@ def execute_command(command_parts, is_propagated=False):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
+    elif command == "WAIT":
+        # WAIT command implementation
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'wait' command")
+        
+        try:
+            numreplicas = int(command_parts[1])
+            timeout = int(command_parts[2])
+        except ValueError:
+            return encode_error("ERR value is not an integer or out of range")
+        
+        # For now, we only handle the simplest case: when numreplicas is 0
+        # In this case, we return 0 immediately (no replicas needed)
+        if numreplicas == 0:
+            return encode_integer(0)
+        
+        # For other cases, return the number of currently connected replicas
+        # (In a later stage, we would wait for replicas to acknowledge)
+        with replicas_lock:
+            current_replicas = len(replicas)
+        
+        # Return the minimum of numreplicas and current_replicas
+        # For now, return current_replicas (number of actually connected replicas)
+        return encode_integer(min(numreplicas, current_replicas))
     elif command == "REPLCONF":
         # As a master, we receive REPLCONF commands from replicas during handshake
         # As a replica, we also handle REPLCONF commands
