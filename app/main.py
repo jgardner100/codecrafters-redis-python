@@ -63,6 +63,15 @@ replica_port = 6379
 replicas = {}
 replicas_lock = threading.Lock()
 
+# Track replica acknowledgments for WAIT command
+# Format: {replica_id: acknowledged_offset}
+replica_acks = {}
+replica_acks_lock = threading.Lock()
+
+# Track last write offset on master (for WAIT with propagated commands)
+last_write_offset = 0
+last_write_offset_lock = threading.Lock()
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -437,7 +446,11 @@ def propagate_command_to_replicas(command_parts):
     
     Sends the command as a RESP array to each replica over their replication connection.
     If a send fails, the replica connection is closed and removed from the registry.
+    
+    Updates the last_write_offset to track when this command was sent.
     """
+    global last_write_offset
+    
     command_encoded = encode_array(command_parts)
     
     with replicas_lock:
@@ -466,6 +479,44 @@ def propagate_command_to_replicas(command_parts):
                         pass
                     del replicas[replica_id]
                     print(f"Removed replica {replica_id} due to connection error")
+    
+    # Update the last write offset to the length of the command we just sent
+    with last_write_offset_lock:
+        last_write_offset += len(command_encoded)
+        print(f"Updated last_write_offset to {last_write_offset}")
+
+
+def send_replconf_getack_to_replicas():
+    """
+    Send REPLCONF GETACK * to all connected replicas to get their current offsets.
+    
+    Returns immediately after sending; replicas will respond asynchronously.
+    """
+    getack_command = encode_array(["REPLCONF", "GETACK", "*"])
+    
+    with replicas_lock:
+        replica_list = list(replicas.items())
+    
+    disconnected_replicas = []
+    for replica_id, replica_socket in replica_list:
+        try:
+            replica_socket.sendall(getack_command)
+            print(f"Sent REPLCONF GETACK * to replica {replica_id}")
+        except (socket.error, BrokenPipeError) as e:
+            print(f"Failed to send REPLCONF GETACK to replica {replica_id}: {e}")
+            disconnected_replicas.append(replica_id)
+    
+    # Remove disconnected replicas
+    if disconnected_replicas:
+        with replicas_lock:
+            for replica_id in disconnected_replicas:
+                if replica_id in replicas:
+                    try:
+                        replicas[replica_id].close()
+                    except:
+                        pass
+                    del replicas[replica_id]
+                    print(f"Removed replica {replica_id} due to connection error")
 
 
 def execute_command(command_parts, is_propagated=False):
@@ -478,7 +529,7 @@ def execute_command(command_parts, is_propagated=False):
         command_parts: List of command parts (strings)
         is_propagated: If True, this command came from master propagation and should not be responded to
     """
-    global server_role
+    global server_role, last_write_offset
     
     if not command_parts:
         return encode_error("ERR empty command")
@@ -498,7 +549,7 @@ def execute_command(command_parts, is_propagated=False):
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
     elif command == "WAIT":
-        # WAIT command implementation
+        # WAIT command implementation with support for propagated commands
         if len(command_parts) < 3:
             return encode_error("ERR wrong number of arguments for 'wait' command")
         
@@ -508,25 +559,74 @@ def execute_command(command_parts, is_propagated=False):
         except ValueError:
             return encode_error("ERR value is not an integer or out of range")
         
-        # Return the number of currently connected replicas
-        # (In a later stage, we would wait for replicas to acknowledge)
+        # Get current number of connected replicas
         with replicas_lock:
-            current_replicas = len(replicas)
+            current_replicas_count = len(replicas)
         
-        # Return the actual number of connected replicas
-        # Even if numreplicas is greater or less than current_replicas,
-        # we return the number of connected replicas (since they're all in sync at offset 0)
-        return encode_integer(current_replicas)
+        # If there are no replicas, return 0 immediately
+        if current_replicas_count == 0:
+            return encode_integer(0)
+        
+        # Check if there have been any write commands since last WAIT
+        with last_write_offset_lock:
+            has_pending_writes = last_write_offset > 0
+        
+        # If there are no pending writes (last_write_offset == 0), all replicas are in sync
+        if not has_pending_writes:
+            return encode_integer(current_replicas_count)
+        
+        # There are pending writes, we need to wait for replicas to acknowledge
+        # Send REPLCONF GETACK * to all replicas
+        send_replconf_getack_to_replicas()
+        
+        # Wait for replicas to acknowledge (up to timeout milliseconds)
+        start_time = time.time()
+        timeout_seconds = timeout / 1000.0
+        
+        while True:
+            # Check how many replicas have acknowledged the write offset
+            with replica_acks_lock:
+                with last_write_offset_lock:
+                    acked_replicas = sum(1 for offset in replica_acks.values() 
+                                       if offset >= last_write_offset)
+            
+            # If we have enough replicas acknowledged or timeout expired, return
+            if acked_replicas >= numreplicas:
+                return encode_integer(acked_replicas)
+            
+            elapsed_time = time.time() - start_time
+            if elapsed_time >= timeout_seconds:
+                # Timeout expired, return how many replicas acknowledged so far
+                with replica_acks_lock:
+                    with last_write_offset_lock:
+                        acked_replicas = sum(1 for offset in replica_acks.values() 
+                                           if offset >= last_write_offset)
+                return encode_integer(acked_replicas)
+            
+            # Sleep a bit before checking again
+            time.sleep(0.001)  # 1ms sleep to avoid busy waiting
     elif command == "REPLCONF":
         # As a master, we receive REPLCONF commands from replicas during handshake
         # As a replica, we also handle REPLCONF commands
-        # For REPLCONF GETACK, we need to respond with REPLCONF ACK and the offset
         if len(command_parts) >= 3 and command_parts[1].upper() == "GETACK":
             # This is a REPLCONF GETACK request
             # Respond with REPLCONF ACK and the current replica offset
             with replica_offset_lock:
                 current_offset = replica_offset
             return encode_array(["REPLCONF", "ACK", str(current_offset)])
+        elif len(command_parts) >= 3 and command_parts[1].upper() == "ACK":
+            # This is a REPLCONF ACK response from a replica (master receiving)
+            # Extract the offset from the response
+            try:
+                replica_offset_value = int(command_parts[2])
+                # We don't have the replica_id from this command, so we can't track it properly
+                # In a real implementation, we'd track which replica this came from
+                # For now, just track the offset
+                print(f"Received REPLCONF ACK with offset {replica_offset_value}")
+            except (ValueError, IndexError):
+                pass
+            # Return empty response or OK (no response needed for ACK)
+            return b""
         else:
             # For other REPLCONF commands, just respond with +OK
             return b"+OK\r\n"
@@ -1568,6 +1668,18 @@ def is_stream_id_valid(new_id_str, last_id_str=None):
     return True, None, new_id_str
 
 
+def handle_replica_ack(replica_addr, offset):
+    """
+    Handle a REPLCONF ACK response from a replica.
+    
+    Updates the replica_acks dictionary to track the current offset
+    acknowledged by the replica.
+    """
+    with replica_acks_lock:
+        replica_acks[replica_addr] = offset
+        print(f"Replica {replica_addr} acknowledged offset {offset}")
+
+
 def handle_client(conn, addr):
     """Handle a single client connection."""
     global active_connections
@@ -1628,6 +1740,10 @@ def handle_client(conn, addr):
                     with replicas_lock:
                         replicas[replica_id] = conn
                     
+                    # Initialize the replica's acknowledged offset
+                    with replica_acks_lock:
+                        replica_acks[replica_id] = 0
+                    
                     print(f"Replica connected and registered: {addr}")
                     print(f"Replica {replica_id} is now ready to receive commands")
                     
@@ -1645,10 +1761,14 @@ def handle_client(conn, addr):
                                 break
                             # Parse and handle REPLCONF ACK responses
                             ack_command_parts = parse_resp(data)
-                            if ack_command_parts and len(ack_command_parts) >= 2:
+                            if ack_command_parts and len(ack_command_parts) >= 3:
                                 if ack_command_parts[0].upper() == "REPLCONF" and ack_command_parts[1].upper() == "ACK":
-                                    # This is an ACK response, we can ignore it or process it
-                                    print(f"Received REPLCONF ACK from replica {replica_id}: offset={ack_command_parts[2] if len(ack_command_parts) > 2 else '?'}")
+                                    # This is an ACK response, track the offset
+                                    try:
+                                        offset = int(ack_command_parts[2])
+                                        handle_replica_ack(replica_id, offset)
+                                    except (ValueError, IndexError):
+                                        pass
                         except (socket.error, BrokenPipeError):
                             # Connection error
                             break
@@ -1814,6 +1934,10 @@ def handle_client(conn, addr):
                         pass
                     del replicas[replica_id]
                     print(f"Replica {replica_id} disconnected")
+            
+            # Also clean up replica acknowledgments
+            with replica_acks_lock:
+                replica_acks.pop(replica_id, None)
         
         print(f"Client disconnected: {addr}")
 
