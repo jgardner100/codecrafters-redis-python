@@ -78,6 +78,13 @@ last_write_offset_lock = threading.Lock()
 rdb_dir = ""  # Directory where RDB file is stored
 rdb_dbfilename = ""  # Name of the RDB file
 
+# AOF persistence configuration
+aof_dir = None  # Will be set to rdb_dir or current working directory
+appendonly = "no"  # AOF is disabled by default
+appenddirname = "appendonlydir"  # Subdirectory for AOF files
+appendfilename = "appendonly.aof"  # Name of the AOF file
+appendfsync = "everysec"  # How often to flush AOF to disk
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -905,9 +912,17 @@ def execute_command(command_parts, is_propagated=False):
             
             # Return the requested parameter value
             if param_name == "dir":
-                return encode_array(["dir", rdb_dir])
+                return encode_array(["dir", rdb_dir if rdb_dir else os.getcwd()])
             elif param_name == "dbfilename":
                 return encode_array(["dbfilename", rdb_dbfilename])
+            elif param_name == "appendonly":
+                return encode_array(["appendonly", appendonly])
+            elif param_name == "appenddirname":
+                return encode_array(["appenddirname", appenddirname])
+            elif param_name == "appendfilename":
+                return encode_array(["appendfilename", appendfilename])
+            elif param_name == "appendfsync":
+                return encode_array(["appendfsync", appendfsync])
             else:
                 # Unknown parameter, return empty array
                 return encode_array([])
@@ -2380,7 +2395,7 @@ def parse_arguments():
     --dbfilename <filename>: Specify the name of the RDB file
     
     Returns the port number.
-    Sets global server_role, replicaof_config, rdb_dir, and rdb_dbfilename based on arguments.
+    Sets global server_role, replicaof_config, replica_port, rdb_dir, and rdb_dbfilename based on arguments.
     """
     global server_role, replicaof_config, replica_port, rdb_dir, rdb_dbfilename
     
