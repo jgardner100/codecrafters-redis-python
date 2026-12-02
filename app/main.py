@@ -2735,11 +2735,13 @@ def connect_to_master():
 
 def create_aof_directory_and_file():
     """
-    Create the append-only directory and empty AOF file when AOF persistence is enabled.
+    Create the append-only directory, empty AOF file, and manifest file when AOF persistence is enabled.
     
     If --appendonly is set to 'yes', creates:
     1. The directory at: <dir>/<appenddirname>/
     2. An empty AOF file at: <dir>/<appenddirname>/<appendfilename>.1.incr.aof
+    3. A manifest file at: <dir>/<appenddirname>/<appendfilename>.manifest
+       containing: file <appendfilename>.1.incr.aof seq 1 type i\n
     
     If the directory already exists, no error is raised.
     If AOF is not enabled, nothing is created.
@@ -2784,6 +2786,23 @@ def create_aof_directory_and_file():
             print(f"AOF file already exists: {aof_file_path}")
     except Exception as e:
         print(f"Error creating AOF file {aof_file_path}: {e}")
+        return
+    
+    # Create the manifest file
+    manifest_filename = f"{appendfilename}.manifest"
+    manifest_file_path = os.path.join(full_aof_path, manifest_filename)
+    
+    try:
+        # Manifest file contains: file <appendfilename>.1.incr.aof seq 1 type i\n
+        manifest_content = f"file {aof_filename} seq 1 type i\n"
+        
+        with open(manifest_file_path, 'w') as f:
+            f.write(manifest_content)
+        
+        print(f"Created manifest file: {manifest_file_path}")
+        print(f"Manifest content: {manifest_content.strip()}")
+    except Exception as e:
+        print(f"Error creating manifest file {manifest_file_path}: {e}")
 
 
 def main():
@@ -2794,7 +2813,7 @@ def main():
     # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
 
-    # Create the AOF directory and empty AOF file if AOF persistence is enabled
+    # Create the AOF directory, empty AOF file, and manifest file if AOF persistence is enabled
     create_aof_directory_and_file()
 
     # Load RDB file if configured
