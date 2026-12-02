@@ -2733,6 +2733,42 @@ def connect_to_master():
         print(f"Error connecting to master: {e}")
 
 
+def create_aof_directory():
+    """
+    Create the append-only directory when AOF persistence is enabled.
+    
+    If --appendonly is set to 'yes', creates the directory at:
+    <dir>/<appenddirname>/
+    
+    If the directory already exists, no error is raised.
+    If AOF is not enabled, the directory is not created.
+    """
+    global appendonly, aof_dir, appenddirname
+    
+    # Only create directory if AOF is enabled
+    if appendonly.lower() != "yes":
+        print(f"AOF persistence is disabled (appendonly={appendonly}), skipping directory creation")
+        return
+    
+    # Determine the full path for the AOF directory
+    if aof_dir:
+        # aof_dir is already set from --dir
+        full_aof_path = os.path.join(aof_dir, appenddirname)
+    else:
+        # Use current working directory as base
+        full_aof_path = os.path.join(os.getcwd(), appenddirname)
+    
+    # Create the directory if it doesn't exist
+    try:
+        if not os.path.exists(full_aof_path):
+            os.makedirs(full_aof_path)
+            print(f"Created AOF directory: {full_aof_path}")
+        else:
+            print(f"AOF directory already exists: {full_aof_path}")
+    except Exception as e:
+        print(f"Error creating AOF directory {full_aof_path}: {e}")
+
+
 def main():
     global server_role
     
@@ -2740,6 +2776,9 @@ def main():
     
     # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
+
+    # Create the AOF directory if AOF persistence is enabled
+    create_aof_directory()
 
     # Load RDB file if configured
     if rdb_dir and rdb_dbfilename:
