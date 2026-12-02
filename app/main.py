@@ -2733,21 +2733,22 @@ def connect_to_master():
         print(f"Error connecting to master: {e}")
 
 
-def create_aof_directory():
+def create_aof_directory_and_file():
     """
-    Create the append-only directory when AOF persistence is enabled.
+    Create the append-only directory and empty AOF file when AOF persistence is enabled.
     
-    If --appendonly is set to 'yes', creates the directory at:
-    <dir>/<appenddirname>/
+    If --appendonly is set to 'yes', creates:
+    1. The directory at: <dir>/<appenddirname>/
+    2. An empty AOF file at: <dir>/<appenddirname>/<appendfilename>.1.incr.aof
     
     If the directory already exists, no error is raised.
-    If AOF is not enabled, the directory is not created.
+    If AOF is not enabled, nothing is created.
     """
-    global appendonly, aof_dir, appenddirname
+    global appendonly, aof_dir, appenddirname, appendfilename
     
     # Only create directory if AOF is enabled
     if appendonly.lower() != "yes":
-        print(f"AOF persistence is disabled (appendonly={appendonly}), skipping directory creation")
+        print(f"AOF persistence is disabled (appendonly={appendonly}), skipping AOF setup")
         return
     
     # Determine the full path for the AOF directory
@@ -2767,6 +2768,22 @@ def create_aof_directory():
             print(f"AOF directory already exists: {full_aof_path}")
     except Exception as e:
         print(f"Error creating AOF directory {full_aof_path}: {e}")
+        return
+    
+    # Create the empty AOF file
+    aof_filename = f"{appendfilename}.1.incr.aof"
+    aof_file_path = os.path.join(full_aof_path, aof_filename)
+    
+    try:
+        if not os.path.exists(aof_file_path):
+            # Create an empty file
+            with open(aof_file_path, 'w') as f:
+                pass  # Create empty file
+            print(f"Created empty AOF file: {aof_file_path}")
+        else:
+            print(f"AOF file already exists: {aof_file_path}")
+    except Exception as e:
+        print(f"Error creating AOF file {aof_file_path}: {e}")
 
 
 def main():
@@ -2777,8 +2794,8 @@ def main():
     # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
 
-    # Create the AOF directory if AOF persistence is enabled
-    create_aof_directory()
+    # Create the AOF directory and empty AOF file if AOF persistence is enabled
+    create_aof_directory_and_file()
 
     # Load RDB file if configured
     if rdb_dir and rdb_dbfilename:
