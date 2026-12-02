@@ -6,6 +6,8 @@ import threading
 import time
 import sys
 import base64
+import os
+import struct
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -523,6 +525,317 @@ def send_replconf_getack_to_replicas():
                     print(f"Removed replica {replica_id} due to connection error")
 
 
+# ============================================================================
+# RDB FILE PARSING FUNCTIONS
+# ============================================================================
+
+def parse_rdb_length_encoding(data, offset):
+    """
+    Parse a length-encoded value from RDB file data.
+    
+    Returns a tuple: (length_value, new_offset, special_type)
+    where special_type is None for normal lengths, or a string indicating special encoding type
+    (e.g., "int8", "int16", "int32", "compressed").
+    """
+    if offset >= len(data):
+        return None, offset, None
+    
+    first_byte = data[offset]
+    high_bits = (first_byte & 0xC0) >> 6
+    low_6_bits = first_byte & 0x3F
+    
+    if high_bits == 0:
+        # 00xxxxxx: 6-bit length
+        return low_6_bits, offset + 1, None
+    elif high_bits == 1:
+        # 01xxxxxx: 14-bit length
+        if offset + 1 >= len(data):
+            return None, offset, None
+        second_byte = data[offset + 1]
+        length = ((low_6_bits << 8) | second_byte)
+        return length, offset + 2, None
+    elif high_bits == 2:
+        # 10xxxxxx: 32-bit length (ignore low 6 bits)
+        if offset + 4 >= len(data):
+            return None, offset, None
+        length = struct.unpack('>I', data[offset + 1:offset + 5])[0]
+        return length, offset + 5, None
+    elif high_bits == 3:
+        # 11xxxxxx: special encoding
+        encoding_type = low_6_bits
+        if encoding_type == 0:
+            # 8-bit integer
+            return "int8", offset + 1, "int8"
+        elif encoding_type == 1:
+            # 16-bit integer
+            return "int16", offset + 1, "int16"
+        elif encoding_type == 2:
+            # 32-bit integer
+            return "int32", offset + 1, "int32"
+        elif encoding_type == 3:
+            # Compressed with LZF
+            return "compressed", offset + 1, "compressed"
+        else:
+            # Unknown encoding
+            return None, offset, None
+
+
+def parse_rdb_string(data, offset):
+    """
+    Parse a string from RDB file data.
+    
+    Returns a tuple: (string_value, new_offset) or (None, offset) if invalid.
+    """
+    length, new_offset, encoding_type = parse_rdb_length_encoding(data, offset)
+    
+    if length is None:
+        return None, offset
+    
+    if encoding_type == "int8":
+        # 8-bit integer stored as string
+        if new_offset >= len(data):
+            return None, offset
+        int_value = data[new_offset]
+        return str(int_value), new_offset + 1
+    elif encoding_type == "int16":
+        # 16-bit integer stored as string (little-endian)
+        if new_offset + 1 >= len(data):
+            return None, offset
+        int_value = struct.unpack('<H', data[new_offset:new_offset + 2])[0]
+        return str(int_value), new_offset + 2
+    elif encoding_type == "int32":
+        # 32-bit integer stored as string (little-endian)
+        if new_offset + 3 >= len(data):
+            return None, offset
+        int_value = struct.unpack('<I', data[new_offset:new_offset + 4])[0]
+        return str(int_value), new_offset + 4
+    elif encoding_type == "compressed":
+        # LZF compressed string - not needed for this stage
+        return None, offset
+    elif isinstance(length, int):
+        # Normal string
+        if new_offset + length > len(data):
+            return None, offset
+        string_value = data[new_offset:new_offset + length].decode('utf-8', errors='replace')
+        return string_value, new_offset + length
+    
+    return None, offset
+
+
+def load_rdb_file(file_path):
+    """
+    Load an RDB file and populate the store with key-value pairs.
+    
+    Supports:
+    - Header and version checking
+    - Metadata section parsing
+    - Database section with key-value pairs
+    - Expiry times (seconds and milliseconds)
+    - String values
+    
+    Returns True on success, False on failure.
+    """
+    global store, expiry_times
+    
+    if not os.path.exists(file_path):
+        print(f"RDB file not found: {file_path}")
+        return False
+    
+    try:
+        with open(file_path, 'rb') as f:
+            data = f.read()
+        
+        offset = 0
+        
+        # Parse header
+        if len(data) < 9:
+            print("RDB file too short")
+            return False
+        
+        header = data[0:5].decode('utf-8', errors='ignore')
+        version = data[5:9].decode('utf-8', errors='ignore')
+        
+        if header != "REDIS":
+            print(f"Invalid RDB header: {header}")
+            return False
+        
+        print(f"RDB version: {version}")
+        offset = 9
+        
+        # Parse metadata section
+        while offset < len(data):
+            byte = data[offset]
+            
+            if byte == 0xFA:
+                # Metadata subsection
+                offset += 1
+                
+                # Parse metadata key
+                meta_key, offset = parse_rdb_string(data, offset)
+                if meta_key is None:
+                    break
+                
+                # Parse metadata value
+                meta_value, offset = parse_rdb_string(data, offset)
+                if meta_value is None:
+                    break
+                
+                print(f"Metadata: {meta_key} = {meta_value}")
+            
+            elif byte == 0xFE:
+                # Database subsection
+                offset += 1
+                
+                # Parse database index
+                db_index, offset, _ = parse_rdb_length_encoding(data, offset)
+                if db_index is None:
+                    break
+                
+                print(f"Database index: {db_index}")
+                
+                # Parse hash table size info (optional)
+                if offset < len(data) and data[offset] == 0xFB:
+                    offset += 1
+                    
+                    # Parse hash table size
+                    hash_table_size, offset, _ = parse_rdb_length_encoding(data, offset)
+                    if hash_table_size is None:
+                        break
+                    
+                    # Parse expires hash table size
+                    expires_size, offset, _ = parse_rdb_length_encoding(data, offset)
+                    if expires_size is None:
+                        break
+                    
+                    print(f"Hash table size: {hash_table_size}, Expires size: {expires_size}")
+                
+                # Parse key-value pairs until next marker
+                while offset < len(data):
+                    byte = data[offset]
+                    
+                    if byte == 0xFF:
+                        # End of file marker
+                        print("Reached end of file marker")
+                        return True
+                    
+                    elif byte == 0xFC:
+                        # Expire time in milliseconds
+                        offset += 1
+                        if offset + 7 >= len(data):
+                            break
+                        expire_ms = struct.unpack('<Q', data[offset:offset + 8])[0]
+                        offset += 8
+                        
+                        # Next byte is value type
+                        if offset >= len(data):
+                            break
+                        value_type = data[offset]
+                        offset += 1
+                        
+                        # Parse key
+                        key, offset = parse_rdb_string(data, offset)
+                        if key is None:
+                            break
+                        
+                        # Parse value based on type
+                        if value_type == 0:
+                            # String type
+                            value, offset = parse_rdb_string(data, offset)
+                            if value is None:
+                                break
+                            
+                            with store_lock:
+                                store[key] = value
+                                expiry_times[key] = expire_ms
+                            
+                            print(f"Loaded key '{key}' with value '{value}' (expires in {expire_ms}ms)")
+                        else:
+                            # Other types not supported yet
+                            break
+                    
+                    elif byte == 0xFD:
+                        # Expire time in seconds
+                        offset += 1
+                        if offset + 3 >= len(data):
+                            break
+                        expire_sec = struct.unpack('<I', data[offset:offset + 4])[0]
+                        offset += 4
+                        
+                        expire_ms = expire_sec * 1000
+                        
+                        # Next byte is value type
+                        if offset >= len(data):
+                            break
+                        value_type = data[offset]
+                        offset += 1
+                        
+                        # Parse key
+                        key, offset = parse_rdb_string(data, offset)
+                        if key is None:
+                            break
+                        
+                        # Parse value based on type
+                        if value_type == 0:
+                            # String type
+                            value, offset = parse_rdb_string(data, offset)
+                            if value is None:
+                                break
+                            
+                            with store_lock:
+                                store[key] = value
+                                expiry_times[key] = expire_ms * 1000  # Convert to milliseconds (already multiplied by 1000 above)
+                            
+                            print(f"Loaded key '{key}' with value '{value}' (expires in {expire_sec}s)")
+                        else:
+                            # Other types not supported yet
+                            break
+                    
+                    elif byte == 0xFA or byte == 0xFE or byte == 0xFF:
+                        # Reached a new section marker, go back to outer loop
+                        break
+                    
+                    else:
+                        # Regular key-value pair without expiry
+                        value_type = byte
+                        offset += 1
+                        
+                        # Parse key
+                        key, offset = parse_rdb_string(data, offset)
+                        if key is None:
+                            break
+                        
+                        # Parse value based on type
+                        if value_type == 0:
+                            # String type
+                            value, offset = parse_rdb_string(data, offset)
+                            if value is None:
+                                break
+                            
+                            with store_lock:
+                                store[key] = value
+                                # Remove any existing expiry
+                                expiry_times.pop(key, None)
+                            
+                            print(f"Loaded key '{key}' with value '{value}'")
+                        else:
+                            # Other types not supported yet
+                            break
+            
+            elif byte == 0xFF:
+                # End of file marker
+                print("Reached end of file marker")
+                return True
+            
+            else:
+                offset += 1
+        
+        return True
+    
+    except Exception as e:
+        print(f"Error loading RDB file: {e}")
+        return False
+
+
 def execute_command(command_parts, is_propagated=False):
     """
     Execute a single command and return the response as a bytes object (raw RESP).
@@ -552,6 +865,30 @@ def execute_command(command_parts, is_propagated=False):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
+    elif command == "KEYS":
+        # KEYS command to return all keys matching a pattern
+        # For this stage, we only support "*" pattern
+        if len(command_parts) < 2:
+            return encode_error("ERR wrong number of arguments for 'keys' command")
+        
+        pattern = command_parts[1]
+        
+        if pattern == "*":
+            # Return all keys
+            with store_lock:
+                all_keys = list(store.keys())
+            
+            # Filter out expired keys
+            valid_keys = []
+            with store_lock:
+                for key in all_keys:
+                    if not is_key_expired(key):
+                        valid_keys.append(key)
+            
+            return encode_array(valid_keys)
+        else:
+            # Other patterns not supported yet
+            return encode_array([])
     elif command == "CONFIG":
         # CONFIG GET command
         if len(command_parts) < 2:
@@ -2369,6 +2706,12 @@ def main():
     
     # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
+
+    # Load RDB file if configured
+    if rdb_dir and rdb_dbfilename:
+        rdb_file_path = os.path.join(rdb_dir, rdb_dbfilename)
+        print(f"Loading RDB file from: {rdb_file_path}")
+        load_rdb_file(rdb_file_path)
 
     # If this is a replica, connect to the master in a separate thread
     if replicaof_config is not None:
