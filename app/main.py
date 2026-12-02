@@ -79,7 +79,7 @@ rdb_dir = ""  # Directory where RDB file is stored
 rdb_dbfilename = ""  # Name of the RDB file
 
 # AOF persistence configuration
-aof_dir = None  # Will be set to rdb_dir or current working directory
+aof_dir = ""  # Directory where AOF files are stored (defaults to current working directory)
 appendonly = "no"  # AOF is disabled by default
 appenddirname = "appendonlydir"  # Subdirectory for AOF files
 appendfilename = "appendonly.aof"  # Name of the AOF file
@@ -2393,11 +2393,17 @@ def parse_arguments():
     --replicaof <host> <port>: Specify this server as a replica of another server
     --dir <directory>: Specify the directory where RDB file is stored
     --dbfilename <filename>: Specify the name of the RDB file
+    --appendonly <yes|no>: Enable or disable AOF persistence
+    --appenddirname <dirname>: Specify the subdirectory for AOF files
+    --appendfilename <filename>: Specify the name of the AOF file
+    --appendfsync <no|always|everysec>: Specify how often to flush AOF to disk
     
     Returns the port number.
-    Sets global server_role, replicaof_config, replica_port, rdb_dir, and rdb_dbfilename based on arguments.
+    Sets global server_role, replicaof_config, replica_port, rdb_dir, rdb_dbfilename, 
+    and AOF configuration variables based on arguments.
     """
     global server_role, replicaof_config, replica_port, rdb_dir, rdb_dbfilename
+    global aof_dir, appendonly, appenddirname, appendfilename, appendfsync
     
     port = 6379  # Default port
     
@@ -2441,9 +2447,22 @@ def parse_arguments():
                 sys.exit(1)
         elif arg == "--dir" and i + 1 < len(sys.argv):
             rdb_dir = sys.argv[i + 1]
+            aof_dir = rdb_dir  # Set AOF directory to the same as RDB directory
             i += 2
         elif arg == "--dbfilename" and i + 1 < len(sys.argv):
             rdb_dbfilename = sys.argv[i + 1]
+            i += 2
+        elif arg == "--appendonly" and i + 1 < len(sys.argv):
+            appendonly = sys.argv[i + 1]
+            i += 2
+        elif arg == "--appenddirname" and i + 1 < len(sys.argv):
+            appenddirname = sys.argv[i + 1]
+            i += 2
+        elif arg == "--appendfilename" and i + 1 < len(sys.argv):
+            appendfilename = sys.argv[i + 1]
+            i += 2
+        elif arg == "--appendfsync" and i + 1 < len(sys.argv):
+            appendfsync = sys.argv[i + 1]
             i += 2
         else:
             i += 1
