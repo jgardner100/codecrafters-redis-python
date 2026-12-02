@@ -85,6 +85,10 @@ appenddirname = "appendonlydir"  # Subdirectory for AOF files
 appendfilename = "appendonly.aof"  # Name of the AOF file
 appendfsync = "everysec"  # How often to flush AOF to disk
 
+# AOF file handle (for writing commands)
+aof_file_handle = None
+aof_file_lock = threading.Lock()
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -451,6 +455,125 @@ def is_write_command(command):
         "FLUSHDB", "FLUSHALL", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST"
     }
     return command in write_commands
+
+
+def get_active_aof_filename():
+    """
+    Read the manifest file and return the name of the active incremental AOF file.
+    
+    The manifest is located at: <aof_dir>/<appenddirname>/<appendfilename>.manifest
+    It contains entries like: file <filename> seq <number> type i
+    
+    We're looking for the entry with 'type i' (incremental).
+    
+    Returns:
+    - The filename of the active incremental AOF file (e.g., "appendonly.aof.1.incr.aof")
+    - None if the manifest doesn't exist or no incremental file is found
+    """
+    global aof_dir, appenddirname, appendfilename
+    
+    # Build path to manifest file
+    if aof_dir:
+        full_aof_path = os.path.join(aof_dir, appenddirname)
+    else:
+        full_aof_path = os.path.join(os.getcwd(), appenddirname)
+    
+    manifest_file_path = os.path.join(full_aof_path, f"{appendfilename}.manifest")
+    
+    try:
+        with open(manifest_file_path, 'r') as f:
+            for line in f:
+                # Parse: file <filename> seq <number> type <type>
+                parts = line.strip().split()
+                if len(parts) >= 6 and parts[0] == "file" and parts[4] == "type":
+                    file_type = parts[5]
+                    if file_type == "i":  # Incremental type
+                        filename = parts[1]
+                        return filename
+    except Exception as e:
+        print(f"Error reading AOF manifest file: {e}")
+    
+    return None
+
+
+def open_aof_file():
+    """
+    Open the active AOF file for appending.
+    
+    Returns the file handle, or None if the file cannot be opened.
+    """
+    global aof_dir, appenddirname, appendfilename, aof_file_handle
+    
+    # Get the active AOF filename from manifest
+    aof_filename = get_active_aof_filename()
+    
+    if aof_filename is None:
+        print("Error: No active AOF file found in manifest")
+        return None
+    
+    # Build full path to AOF file
+    if aof_dir:
+        full_aof_path = os.path.join(aof_dir, appenddirname)
+    else:
+        full_aof_path = os.path.join(os.getcwd(), appenddirname)
+    
+    aof_file_path = os.path.join(full_aof_path, aof_filename)
+    
+    try:
+        # Open in append mode
+        file_handle = open(aof_file_path, 'ab')
+        print(f"Opened AOF file for writing: {aof_file_path}")
+        return file_handle
+    except Exception as e:
+        print(f"Error opening AOF file {aof_file_path}: {e}")
+        return None
+
+
+def append_command_to_aof(command_parts):
+    """
+    Append a write command to the AOF file in RESP format.
+    
+    The command is encoded as a RESP array and written to the file.
+    If appendfsync is set to 'always', the file is flushed to disk.
+    
+    Args:
+        command_parts: List of command parts (strings)
+    
+    Returns:
+        True if successful, False otherwise
+    """
+    global aof_file_handle, appendonly, appendfsync, aof_file_lock
+    
+    # Only write if AOF is enabled
+    if appendonly.lower() != "yes":
+        return True
+    
+    try:
+        with aof_file_lock:
+            # Open file if not already open
+            if aof_file_handle is None:
+                aof_file_handle = open_aof_file()
+                if aof_file_handle is None:
+                    return False
+            
+            # Encode the command as a RESP array
+            command_encoded = encode_array(command_parts)
+            
+            # Write to file
+            aof_file_handle.write(command_encoded)
+            
+            # Flush to disk if appendfsync is 'always'
+            if appendfsync.lower() == "always":
+                aof_file_handle.flush()
+                os.fsync(aof_file_handle.fileno())
+                print(f"Appended and flushed command to AOF: {command_parts[0]}")
+            else:
+                print(f"Appended command to AOF: {command_parts[0]}")
+            
+            return True
+    except Exception as e:
+        print(f"Error appending command to AOF: {e}")
+        return False
 
 
 def propagate_command_to_replicas(command_parts):
@@ -864,6 +987,9 @@ def execute_command(command_parts, is_propagated=False):
     if server_role == "master" and is_write_command(command):
         # Propagate to replicas asynchronously
         propagate_command_to_replicas(command_parts)
+        
+        # Append to AOF file if enabled
+        append_command_to_aof(command_parts)
     
     if command == "PING":
         return b"+PONG\r\n"
