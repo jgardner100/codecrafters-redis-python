@@ -2496,8 +2496,11 @@ def handle_client(conn, addr):
                                         client_subscription_modes[conn_id] = False
                         elif command == "PING":
                             # PING in subscription mode has special response format
-                            # We'll handle this in a later stage
-                            conn.sendall(b"+PONG\r\n")
+                            # Response: *2\r\n$4\r\npong\r\n$0\r\n\r\n
+                            response = b"*2\r\n"
+                            response += b"$4\r\npong\r\n"
+                            response += b"$0\r\n\r\n"
+                            conn.sendall(response)
                         elif command == "QUIT":
                             # QUIT command to close the connection
                             conn.sendall(b"+OK\r\n")
