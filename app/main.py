@@ -591,6 +591,96 @@ def append_command_to_aof(command_parts):
         return False
 
 
+def replay_aof_file():
+    """
+    Replay commands from the AOF file to restore the database state on startup.
+    
+    This function:
+    1. Reads the manifest file at <aof_dir>/<appenddirname>/<appendfilename>.manifest
+    2. Finds the entry with type 'i' (incremental file)
+    3. Opens the AOF file and parses RESP-encoded commands
+    4. Executes each command as if a client had sent it
+    
+    Returns:
+    - The number of commands replayed if successful
+    - 0 if AOF is not enabled or no AOF file found
+    - Raises an exception if there's a critical error
+    """
+    global appendonly, aof_dir, appenddirname, appendfilename
+    
+    # Only replay if AOF is enabled
+    if appendonly.lower() != "yes":
+        print("AOF persistence is disabled, skipping AOF replay")
+        return 0
+    
+    # Get the active AOF filename from manifest
+    aof_filename = get_active_aof_filename()
+    
+    if aof_filename is None:
+        print("No active AOF file found in manifest, skipping replay")
+        return 0
+    
+    # Build full path to AOF file
+    if aof_dir:
+        full_aof_path = os.path.join(aof_dir, appenddirname)
+    else:
+        full_aof_path = os.path.join(os.getcwd(), appenddirname)
+    
+    aof_file_path = os.path.join(full_aof_path, aof_filename)
+    
+    # Check if AOF file exists
+    if not os.path.exists(aof_file_path):
+        print(f"AOF file not found: {aof_file_path}")
+        return 0
+    
+    # Read the AOF file
+    try:
+        with open(aof_file_path, 'rb') as f:
+            aof_data = f.read()
+    except Exception as e:
+        print(f"Error reading AOF file {aof_file_path}: {e}")
+        return 0
+    
+    # If the file is empty, that's OK - just log and return
+    if not aof_data:
+        print(f"AOF file is empty: {aof_file_path}")
+        return 0
+    
+    # Parse and execute RESP-encoded commands from the AOF file
+    commands_replayed = 0
+    
+    try:
+        # Parse all RESP commands from the data
+        # We need to handle multiple commands in the file
+        commands = parse_multiple_resp_arrays(aof_data)
+        
+        print(f"Found {len(commands)} commands in AOF file")
+        
+        # Execute each command
+        for idx, command_parts in enumerate(commands):
+            if not command_parts:
+                continue
+            
+            command_name = command_parts[0].upper()
+            print(f"Replaying command {idx + 1}: {command_name} {' '.join(command_parts[1:])}")
+            
+            # Execute the command (is_propagated=True means don't propagate or append to AOF again)
+            # Actually, we should execute it normally to populate the store
+            # but we don't need to send a response
+            response = execute_command(command_parts, is_propagated=True)
+            
+            commands_replayed += 1
+        
+        print(f"Successfully replayed {commands_replayed} commands from AOF file")
+        return commands_replayed
+    
+    except Exception as e:
+        print(f"Error replaying AOF file: {e}")
+        import traceback
+        traceback.print_exc()
+        return 0
+
+
 def propagate_command_to_replicas(command_parts):
     """
     Propagate a write command to all connected replicas.
@@ -999,7 +1089,7 @@ def execute_command(command_parts, is_propagated=False):
     command = command_parts[0].upper()
     
     # Check if this is a write command and propagate if on master
-    if server_role == "master" and is_write_command(command):
+    if server_role == "master" and is_write_command(command) and not is_propagated:
         # Propagate to replicas asynchronously
         propagate_command_to_replicas(command_parts)
         
@@ -2874,22 +2964,24 @@ def connect_to_master():
         print(f"Error connecting to master: {e}")
 
 
-def create_aof_directory_and_file():
+def create_aof_directory_and_files():
     """
-    Create the append-only directory, empty AOF file, and manifest file when AOF persistence is enabled.
+    Ensure the append-only directory exists and optionally create an empty AOF file and manifest.
     
-    If --appendonly is set to 'yes', creates:
-    1. The directory at: <dir>/<appenddirname>/
-    2. An empty AOF file at: <dir>/<appenddirname>/<appendfilename>.1.incr.aof
-    3. A manifest file at: <dir>/<appenddirname>/<appendfilename>.manifest
-       containing: file <appendfilename>.1.incr.aof seq 1 type i\n
+    This function:
+    1. Creates the directory at: <dir>/<appenddirname>/  (only if it doesn't exist)
+    2. If the directory didn't exist before (newly created):
+       - Creates an empty AOF file at: <dir>/<appenddirname>/<appendfilename>.1.incr.aof
+       - Creates a manifest file at: <dir>/<appenddirname>/<appendfilename>.manifest
+         containing: file <appendfilename>.1.incr.aof seq 1 type i\n
+    3. If the directory already exists:
+       - Don't create or overwrite anything (the directory already has files from tester)
     
-    If the directory already exists, no error is raised.
     If AOF is not enabled, nothing is created.
     """
     global appendonly, aof_dir, appenddirname, appendfilename
     
-    # Only create directory if AOF is enabled
+    # Only process if AOF is enabled
     if appendonly.lower() != "yes":
         print(f"AOF persistence is disabled (appendonly={appendonly}), skipping AOF setup")
         return
@@ -2902,9 +2994,12 @@ def create_aof_directory_and_file():
         # Use current working directory as base
         full_aof_path = os.path.join(os.getcwd(), appenddirname)
     
+    # Check if directory already exists
+    dir_already_exists = os.path.exists(full_aof_path)
+    
     # Create the directory if it doesn't exist
     try:
-        if not os.path.exists(full_aof_path):
+        if not dir_already_exists:
             os.makedirs(full_aof_path)
             print(f"Created AOF directory: {full_aof_path}")
         else:
@@ -2913,37 +3008,36 @@ def create_aof_directory_and_file():
         print(f"Error creating AOF directory {full_aof_path}: {e}")
         return
     
-    # Create the empty AOF file
-    aof_filename = f"{appendfilename}.1.incr.aof"
-    aof_file_path = os.path.join(full_aof_path, aof_filename)
-    
-    try:
-        if not os.path.exists(aof_file_path):
+    # Only create empty files if the directory was just created
+    if not dir_already_exists:
+        # Create the empty AOF file
+        aof_filename = f"{appendfilename}.1.incr.aof"
+        aof_file_path = os.path.join(full_aof_path, aof_filename)
+        
+        try:
             # Create an empty file
             with open(aof_file_path, 'w') as f:
                 pass  # Create empty file
             print(f"Created empty AOF file: {aof_file_path}")
-        else:
-            print(f"AOF file already exists: {aof_file_path}")
-    except Exception as e:
-        print(f"Error creating AOF file {aof_file_path}: {e}")
-        return
-    
-    # Create the manifest file
-    manifest_filename = f"{appendfilename}.manifest"
-    manifest_file_path = os.path.join(full_aof_path, manifest_filename)
-    
-    try:
-        # Manifest file contains: file <appendfilename>.1.incr.aof seq 1 type i\n
-        manifest_content = f"file {aof_filename} seq 1 type i\n"
+        except Exception as e:
+            print(f"Error creating AOF file {aof_file_path}: {e}")
+            return
         
-        with open(manifest_file_path, 'w') as f:
-            f.write(manifest_content)
+        # Create the manifest file
+        manifest_filename = f"{appendfilename}.manifest"
+        manifest_file_path = os.path.join(full_aof_path, manifest_filename)
         
-        print(f"Created manifest file: {manifest_file_path}")
-        print(f"Manifest content: {manifest_content.strip()}")
-    except Exception as e:
-        print(f"Error creating manifest file {manifest_file_path}: {e}")
+        try:
+            # Manifest file contains: file <appendfilename>.1.incr.aof seq 1 type i\n
+            manifest_content = f"file {aof_filename} seq 1 type i\n"
+            
+            with open(manifest_file_path, 'w') as f:
+                f.write(manifest_content)
+            
+            print(f"Created manifest file: {manifest_file_path}")
+            print(f"Manifest content: {manifest_content.strip()}")
+        except Exception as e:
+            print(f"Error creating manifest file {manifest_file_path}: {e}")
 
 
 def main():
@@ -2954,8 +3048,11 @@ def main():
     # Parse command-line arguments to get the port and replication config
     port = parse_arguments()
 
-    # Create the AOF directory, empty AOF file, and manifest file if AOF persistence is enabled
-    create_aof_directory_and_file()
+    # Create the AOF directory and files (only if necessary)
+    create_aof_directory_and_files()
+
+    # Replay commands from the AOF file on startup
+    replay_aof_file()
 
     # Load RDB file if configured
     if rdb_dir and rdb_dbfilename:
