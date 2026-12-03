@@ -27,6 +27,11 @@ blocked_clients_lock = threading.Lock()
 blocked_streams = {}
 blocked_streams_lock = threading.Lock()
 
+# Dictionary to track subscribers to channels
+# Format: {channel_name: [connection, ...]}
+subscribers = {}
+subscribers_lock = threading.Lock()
+
 # Dictionary to track transaction state per connection
 # Format: {connection_id: {"in_transaction": bool, "queued_commands": [...]}}
 transaction_states = {}
@@ -1103,6 +1108,28 @@ def execute_command(command_parts, is_propagated=False):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
+    elif command == "SUBSCRIBE":
+        # Handle SUBSCRIBE command
+        if len(command_parts) < 2:
+            return encode_error("ERR wrong number of arguments for 'subscribe' command")
+        
+        # For this stage, we only handle a single SUBSCRIBE with one channel
+        # The response format is:
+        # *3\r\n
+        # $9\r\nsubscribe\r\n
+        # $<len>\r\n<channel_name>\r\n
+        # :1\r\n
+        
+        channel_name = command_parts[1]
+        
+        # Return the subscription confirmation response
+        # This is a special response that includes the channel name and subscription count
+        response = b"*3\r\n"
+        response += b"$9\r\nsubscribe\r\n"
+        response += encode_bulk_string(channel_name)
+        response += encode_integer(1)
+        
+        return response
     elif command == "KEYS":
         # KEYS command to return all keys matching a pattern
         # For this stage, we only support "*" pattern
@@ -2318,6 +2345,8 @@ def handle_client(conn, addr):
     
     is_replica_connection = False
     replica_id = None
+    is_subscription_mode = False
+    subscription_channels = set()
     
     try:
         with conn:
@@ -2385,6 +2414,61 @@ def handle_client(conn, addr):
                             break
                     # Exit the loop when replica disconnects
                     break
+                
+                # Check if we're in subscription mode
+                if is_subscription_mode:
+                    # In subscription mode, only SUBSCRIBE, PSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE are allowed
+                    if command in ["SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE"]:
+                        # Handle subscription commands
+                        if command == "SUBSCRIBE":
+                            # Add channels to subscription
+                            for channel in command_parts[1:]:
+                                subscription_channels.add(channel)
+                                # Send subscription confirmation
+                                response = b"*3\r\n"
+                                response += b"$9\r\nsubscribe\r\n"
+                                response += encode_bulk_string(channel)
+                                response += encode_integer(len(subscription_channels))
+                                conn.sendall(response)
+                        elif command == "UNSUBSCRIBE":
+                            # Remove channels from subscription
+                            if len(command_parts) > 1:
+                                channels_to_remove = command_parts[1:]
+                            else:
+                                channels_to_remove = list(subscription_channels)
+                            
+                            for channel in channels_to_remove:
+                                if channel in subscription_channels:
+                                    subscription_channels.remove(channel)
+                                    # Send unsubscription confirmation
+                                    response = b"*3\r\n"
+                                    response += b"$11\r\nunsubscribe\r\n"
+                                    response += encode_bulk_string(channel)
+                                    response += encode_integer(len(subscription_channels))
+                                    conn.sendall(response)
+                            
+                            # If no more subscriptions, exit subscription mode
+                            if len(subscription_channels) == 0:
+                                is_subscription_mode = False
+                    else:
+                        # Other commands are not allowed in subscription mode
+                        conn.sendall(encode_error("ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT are allowed in this context"))
+                    continue
+                
+                # Handle SUBSCRIBE command - enters subscription mode
+                if command == "SUBSCRIBE":
+                    is_subscription_mode = True
+                    
+                    # Add channels to subscription
+                    for channel in command_parts[1:]:
+                        subscription_channels.add(channel)
+                        # Send subscription confirmation
+                        response = b"*3\r\n"
+                        response += b"$9\r\nsubscribe\r\n"
+                        response += encode_bulk_string(channel)
+                        response += encode_integer(len(subscription_channels))
+                        conn.sendall(response)
+                    continue
                 
                 # Check if we're in a transaction
                 with transaction_states_lock:
