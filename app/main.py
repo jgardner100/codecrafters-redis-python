@@ -28,7 +28,7 @@ blocked_streams = {}
 blocked_streams_lock = threading.Lock()
 
 # Dictionary to track subscribers to channels
-# Format: {channel_name: [connection, ...]}
+# Format: {channel_name: set(connection_ids)}
 subscribers = {}
 subscribers_lock = threading.Lock()
 
@@ -1150,6 +1150,26 @@ def execute_command(command_parts, is_propagated=False):
             combined_response += encode_integer(i + 1)
         
         return combined_response
+    elif command == "PUBLISH":
+        # Handle PUBLISH command
+        # PUBLISH channel_name message_contents
+        # Response: (integer) number of clients subscribed to the channel
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'publish' command")
+        
+        channel_name = command_parts[1]
+        message_contents = command_parts[2]
+        
+        # Count subscribers for this channel
+        with subscribers_lock:
+            # Count how many connection IDs are subscribed to this channel
+            if channel_name in subscribers:
+                subscriber_count = len(subscribers[channel_name])
+            else:
+                subscriber_count = 0
+        
+        # Return the number of subscribers as a RESP integer
+        return encode_integer(subscriber_count)
     elif command == "KEYS":
         # KEYS command to return all keys matching a pattern
         # For this stage, we only support "*" pattern
@@ -2460,6 +2480,12 @@ def handle_client(conn, addr):
                                     client_subscriptions[conn_id].add(channel)
                                     subscription_count = len(client_subscriptions[conn_id])
                                 
+                                # Also add this connection to the subscribers list for the channel
+                                with subscribers_lock:
+                                    if channel not in subscribers:
+                                        subscribers[channel] = set()
+                                    subscribers[channel].add(conn_id)
+                                
                                 # Send subscription confirmation
                                 response = b"*3\r\n"
                                 response += b"$9\r\nsubscribe\r\n"
@@ -2481,6 +2507,13 @@ def handle_client(conn, addr):
                                         subscription_count = len(client_subscriptions[conn_id])
                                     else:
                                         subscription_count = len(client_subscriptions[conn_id])
+                                
+                                # Also remove this connection from the subscribers list for the channel
+                                with subscribers_lock:
+                                    if channel in subscribers:
+                                        subscribers[channel].discard(conn_id)
+                                        if len(subscribers[channel]) == 0:
+                                            del subscribers[channel]
                                 
                                 # Send unsubscription confirmation
                                 response = b"*3\r\n"
@@ -2521,6 +2554,12 @@ def handle_client(conn, addr):
                         with client_subscriptions_lock:
                             client_subscriptions[conn_id].add(channel)
                             subscription_count = len(client_subscriptions[conn_id])
+                        
+                        # Also add this connection to the subscribers list for the channel
+                        with subscribers_lock:
+                            if channel not in subscribers:
+                                subscribers[channel] = set()
+                            subscribers[channel].add(conn_id)
                         
                         # Send subscription confirmation for each channel
                         response = b"*3\r\n"
@@ -2681,7 +2720,15 @@ def handle_client(conn, addr):
         
         # Clean up client subscriptions
         with client_subscriptions_lock:
-            client_subscriptions.pop(conn_id, None)
+            subscribed_channels = client_subscriptions.pop(conn_id, set())
+        
+        # Remove this connection from all subscriber lists
+        with subscribers_lock:
+            for channel in subscribed_channels:
+                if channel in subscribers:
+                    subscribers[channel].discard(conn_id)
+                    if len(subscribers[channel]) == 0:
+                        del subscribers[channel]
         
         # Clean up client subscription mode state
         with client_subscription_modes_lock:
