@@ -32,6 +32,11 @@ blocked_streams_lock = threading.Lock()
 subscribers = {}
 subscribers_lock = threading.Lock()
 
+# Dictionary to map connection IDs to their sockets
+# Format: {connection_id: socket}
+connection_sockets = {}
+connection_sockets_lock = threading.Lock()
+
 # Dictionary to track per-client subscribed channels
 # Format: {connection_id: set of channel names}
 client_subscriptions = {}
@@ -775,6 +780,50 @@ def send_replconf_getack_to_replicas():
                     print(f"Removed replica {replica_id} due to connection error")
 
 
+def deliver_message_to_subscribers(channel_name, message_contents):
+    """
+    Deliver a published message to all subscribed clients.
+    
+    For each subscribed client, sends a message in the format:
+    *3\r\n
+    $7\r\n
+    message\r\n
+    $<channel_len>\r\n
+    <channel_name>\r\n
+    $<message_len>\r\n
+    <message_contents>\r\n
+    
+    Args:
+        channel_name: The channel name (string)
+        message_contents: The message to deliver (string)
+    """
+    # Build the message response
+    message_response = b"*3\r\n"
+    message_response += b"$7\r\nmessage\r\n"
+    message_response += encode_bulk_string(channel_name)
+    message_response += encode_bulk_string(message_contents)
+    
+    # Get the list of subscribed connection IDs for this channel
+    with subscribers_lock:
+        if channel_name not in subscribers:
+            return  # No subscribers
+        
+        # Make a copy of subscriber list to avoid holding lock too long
+        subscriber_list = list(subscribers[channel_name])
+    
+    # Send the message to each subscriber
+    with connection_sockets_lock:
+        for conn_id in subscriber_list:
+            if conn_id in connection_sockets:
+                try:
+                    conn_socket = connection_sockets[conn_id]
+                    conn_socket.sendall(message_response)
+                    print(f"Delivered message to subscriber {conn_id} on channel {channel_name}")
+                except (socket.error, BrokenPipeError) as e:
+                    print(f"Failed to deliver message to subscriber {conn_id}: {e}")
+                    # Note: We don't remove the connection here, it will be cleaned up when the connection closes
+
+
 # ============================================================================
 # RDB FILE PARSING FUNCTIONS
 # ============================================================================
@@ -1167,6 +1216,9 @@ def execute_command(command_parts, is_propagated=False):
                 subscriber_count = len(subscribers[channel_name])
             else:
                 subscriber_count = 0
+        
+        # Deliver the message to all subscribed clients
+        deliver_message_to_subscribers(channel_name, message_contents)
         
         # Return the number of subscribers as a RESP integer
         return encode_integer(subscriber_count)
@@ -2391,6 +2443,10 @@ def handle_client(conn, addr):
     with client_subscription_modes_lock:
         client_subscription_modes[conn_id] = False
     
+    # Register this connection's socket for message delivery
+    with connection_sockets_lock:
+        connection_sockets[conn_id] = conn
+    
     is_replica_connection = False
     replica_id = None
     
@@ -2733,6 +2789,10 @@ def handle_client(conn, addr):
         # Clean up client subscription mode state
         with client_subscription_modes_lock:
             client_subscription_modes.pop(conn_id, None)
+        
+        # Clean up connection socket mapping
+        with connection_sockets_lock:
+            connection_sockets.pop(conn_id, None)
         
         # Clean up replica connection if it was a replica
         if is_replica_connection and replica_id is not None:
