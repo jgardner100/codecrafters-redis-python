@@ -37,6 +37,11 @@ subscribers_lock = threading.Lock()
 client_subscriptions = {}
 client_subscriptions_lock = threading.Lock()
 
+# Dictionary to track per-client subscribed mode state
+# Format: {connection_id: bool}
+client_subscription_modes = {}
+client_subscription_modes_lock = threading.Lock()
+
 # Dictionary to track transaction state per connection
 # Format: {connection_id: {"in_transaction": bool, "queued_commands": [...]}}
 transaction_states = {}
@@ -2362,9 +2367,12 @@ def handle_client(conn, addr):
     with client_subscriptions_lock:
         client_subscriptions[conn_id] = set()
     
+    # Initialize client subscription mode state
+    with client_subscription_modes_lock:
+        client_subscription_modes[conn_id] = False
+    
     is_replica_connection = False
     replica_id = None
-    is_subscription_mode = False
     
     try:
         with conn:
@@ -2434,9 +2442,14 @@ def handle_client(conn, addr):
                     break
                 
                 # Check if we're in subscription mode
+                with client_subscription_modes_lock:
+                    is_subscription_mode = client_subscription_modes[conn_id]
+                
                 if is_subscription_mode:
-                    # In subscription mode, only SUBSCRIBE, PSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE are allowed
-                    if command in ["SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE"]:
+                    # In subscription mode, only specific commands are allowed
+                    allowed_commands = ["SUBSCRIBE", "PSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "PING", "QUIT", "RESET"]
+                    
+                    if command in allowed_commands:
                         # Handle subscription commands
                         if command == "SUBSCRIBE":
                             # Add channels to subscription
@@ -2479,15 +2492,26 @@ def handle_client(conn, addr):
                             # If no more subscriptions, exit subscription mode
                             with client_subscriptions_lock:
                                 if len(client_subscriptions[conn_id]) == 0:
-                                    is_subscription_mode = False
+                                    with client_subscription_modes_lock:
+                                        client_subscription_modes[conn_id] = False
+                        elif command == "PING":
+                            # PING in subscription mode has special response format
+                            # We'll handle this in a later stage
+                            conn.sendall(b"+PONG\r\n")
+                        elif command == "QUIT":
+                            # QUIT command to close the connection
+                            conn.sendall(b"+OK\r\n")
+                            break
                     else:
                         # Other commands are not allowed in subscription mode
-                        conn.sendall(encode_error("ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT are allowed in this context"))
+                        conn.sendall(encode_error(f"ERR can't execute '{command.lower()}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"))
                     continue
                 
                 # Handle SUBSCRIBE command - enters subscription mode
                 if command == "SUBSCRIBE":
-                    is_subscription_mode = True
+                    # Mark this client as being in subscription mode
+                    with client_subscription_modes_lock:
+                        client_subscription_modes[conn_id] = True
                     
                     # Add channels to subscription
                     for channel in command_parts[1:]:
@@ -2655,6 +2679,10 @@ def handle_client(conn, addr):
         # Clean up client subscriptions
         with client_subscriptions_lock:
             client_subscriptions.pop(conn_id, None)
+        
+        # Clean up client subscription mode state
+        with client_subscription_modes_lock:
+            client_subscription_modes.pop(conn_id, None)
         
         # Clean up replica connection if it was a replica
         if is_replica_connection and replica_id is not None:
