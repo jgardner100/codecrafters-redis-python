@@ -440,13 +440,15 @@ def mark_key_dirty(key):
 
 def is_write_command(command):
     """
-    Determine if a command is a write command that should be propagated to replicas.
+    Determine if a command is a write command that should be logged to AOF and propagated to replicas.
     
     Write commands are those that modify the dataset, such as SET, DEL, INCR, etc.
-    Read-only commands like GET, PING, ECHO are not propagated.
+    Read-only commands like GET, PING, ECHO are NOT write commands and should not be logged to AOF.
+    
+    Returns True if the command modifies data, False otherwise.
     """
     write_commands = {
-        "SET", "GET", "INCR", "DECR", "DEL", "APPEND", "INCRBYFLOAT",
+        "SET", "INCR", "DECR", "DEL", "APPEND", "INCRBYFLOAT",
         "RPUSH", "LPUSH", "RPOP", "LPOP", "LSET", "LTRIM",
         "SADD", "SREM", "SPOP",
         "HSET", "HDEL", "HINCRBY", "HINCRBYFLOAT",
@@ -533,6 +535,9 @@ def append_command_to_aof(command_parts):
     """
     Append a write command to the AOF file in RESP format.
     
+    Only write commands (those that modify data) are appended.
+    Read-only commands like GET, PING, ECHO are NOT appended.
+    
     The command is encoded as a RESP array and written to the file.
     If appendfsync is set to 'always', the file is flushed to disk.
     
@@ -546,6 +551,16 @@ def append_command_to_aof(command_parts):
     
     # Only write if AOF is enabled
     if appendonly.lower() != "yes":
+        return True
+    
+    # Check if this is a write command - only write commands should be logged
+    if not command_parts:
+        return True
+    
+    command = command_parts[0].upper()
+    if not is_write_command(command):
+        # This is a read command, don't append to AOF
+        print(f"Skipping AOF append for non-modifying command: {command}")
         return True
     
     try:
@@ -566,9 +581,9 @@ def append_command_to_aof(command_parts):
             if appendfsync.lower() == "always":
                 aof_file_handle.flush()
                 os.fsync(aof_file_handle.fileno())
-                print(f"Appended and flushed command to AOF: {command_parts[0]}")
+                print(f"Appended and flushed write command to AOF: {command_parts[0]}")
             else:
-                print(f"Appended command to AOF: {command_parts[0]}")
+                print(f"Appended write command to AOF: {command_parts[0]}")
             
             return True
     except Exception as e:
@@ -988,7 +1003,7 @@ def execute_command(command_parts, is_propagated=False):
         # Propagate to replicas asynchronously
         propagate_command_to_replicas(command_parts)
         
-        # Append to AOF file if enabled
+        # Append to AOF file if enabled (only write commands are appended)
         append_command_to_aof(command_parts)
     
     if command == "PING":
