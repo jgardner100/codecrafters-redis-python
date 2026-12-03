@@ -32,6 +32,11 @@ blocked_streams_lock = threading.Lock()
 subscribers = {}
 subscribers_lock = threading.Lock()
 
+# Dictionary to track per-client subscribed channels
+# Format: {connection_id: set of channel names}
+client_subscriptions = {}
+client_subscriptions_lock = threading.Lock()
+
 # Dictionary to track transaction state per connection
 # Format: {connection_id: {"in_transaction": bool, "queued_commands": [...]}}
 transaction_states = {}
@@ -1113,23 +1118,33 @@ def execute_command(command_parts, is_propagated=False):
         if len(command_parts) < 2:
             return encode_error("ERR wrong number of arguments for 'subscribe' command")
         
-        # For this stage, we only handle a single SUBSCRIBE with one channel
+        # For this stage, we handle one or more channels
         # The response format is:
         # *3\r\n
         # $9\r\nsubscribe\r\n
         # $<len>\r\n<channel_name>\r\n
-        # :1\r\n
+        # :<subscription_count>\r\n
         
-        channel_name = command_parts[1]
+        channels = command_parts[1:]
         
-        # Return the subscription confirmation response
-        # This is a special response that includes the channel name and subscription count
-        response = b"*3\r\n"
-        response += b"$9\r\nsubscribe\r\n"
-        response += encode_bulk_string(channel_name)
-        response += encode_integer(1)
+        # Return the subscription confirmation responses
+        # We need to combine multiple responses
+        responses = []
+        for channel in channels:
+            response = b"*3\r\n"
+            response += b"$9\r\nsubscribe\r\n"
+            response += encode_bulk_string(channel)
+            # The subscription count will be set when we handle this in the client handler
+            responses.append(response)
         
-        return response
+        # Combine all responses
+        combined_response = b""
+        for i, response in enumerate(responses):
+            combined_response += response
+            # Subscription count is 1-based index + 1 (or the actual count per client)
+            combined_response += encode_integer(i + 1)
+        
+        return combined_response
     elif command == "KEYS":
         # KEYS command to return all keys matching a pattern
         # For this stage, we only support "*" pattern
@@ -2343,10 +2358,13 @@ def handle_client(conn, addr):
     with dirty_watched_keys_lock:
         dirty_watched_keys[conn_id] = set()
     
+    # Initialize client subscriptions tracking
+    with client_subscriptions_lock:
+        client_subscriptions[conn_id] = set()
+    
     is_replica_connection = False
     replica_id = None
     is_subscription_mode = False
-    subscription_channels = set()
     
     try:
         with conn:
@@ -2423,33 +2441,45 @@ def handle_client(conn, addr):
                         if command == "SUBSCRIBE":
                             # Add channels to subscription
                             for channel in command_parts[1:]:
-                                subscription_channels.add(channel)
+                                # Add channel to this client's subscriptions
+                                with client_subscriptions_lock:
+                                    was_new = channel not in client_subscriptions[conn_id]
+                                    client_subscriptions[conn_id].add(channel)
+                                    subscription_count = len(client_subscriptions[conn_id])
+                                
                                 # Send subscription confirmation
                                 response = b"*3\r\n"
                                 response += b"$9\r\nsubscribe\r\n"
                                 response += encode_bulk_string(channel)
-                                response += encode_integer(len(subscription_channels))
+                                response += encode_integer(subscription_count)
                                 conn.sendall(response)
                         elif command == "UNSUBSCRIBE":
                             # Remove channels from subscription
                             if len(command_parts) > 1:
                                 channels_to_remove = command_parts[1:]
                             else:
-                                channels_to_remove = list(subscription_channels)
+                                with client_subscriptions_lock:
+                                    channels_to_remove = list(client_subscriptions[conn_id])
                             
                             for channel in channels_to_remove:
-                                if channel in subscription_channels:
-                                    subscription_channels.remove(channel)
-                                    # Send unsubscription confirmation
-                                    response = b"*3\r\n"
-                                    response += b"$11\r\nunsubscribe\r\n"
-                                    response += encode_bulk_string(channel)
-                                    response += encode_integer(len(subscription_channels))
-                                    conn.sendall(response)
+                                with client_subscriptions_lock:
+                                    if channel in client_subscriptions[conn_id]:
+                                        client_subscriptions[conn_id].remove(channel)
+                                        subscription_count = len(client_subscriptions[conn_id])
+                                    else:
+                                        subscription_count = len(client_subscriptions[conn_id])
+                                
+                                # Send unsubscription confirmation
+                                response = b"*3\r\n"
+                                response += b"$11\r\nunsubscribe\r\n"
+                                response += encode_bulk_string(channel)
+                                response += encode_integer(subscription_count)
+                                conn.sendall(response)
                             
                             # If no more subscriptions, exit subscription mode
-                            if len(subscription_channels) == 0:
-                                is_subscription_mode = False
+                            with client_subscriptions_lock:
+                                if len(client_subscriptions[conn_id]) == 0:
+                                    is_subscription_mode = False
                     else:
                         # Other commands are not allowed in subscription mode
                         conn.sendall(encode_error("ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT are allowed in this context"))
@@ -2461,12 +2491,15 @@ def handle_client(conn, addr):
                     
                     # Add channels to subscription
                     for channel in command_parts[1:]:
-                        subscription_channels.add(channel)
-                        # Send subscription confirmation
+                        with client_subscriptions_lock:
+                            client_subscriptions[conn_id].add(channel)
+                            subscription_count = len(client_subscriptions[conn_id])
+                        
+                        # Send subscription confirmation for each channel
                         response = b"*3\r\n"
                         response += b"$9\r\nsubscribe\r\n"
                         response += encode_bulk_string(channel)
-                        response += encode_integer(len(subscription_channels))
+                        response += encode_integer(subscription_count)
                         conn.sendall(response)
                     continue
                 
@@ -2618,6 +2651,10 @@ def handle_client(conn, addr):
         # Clean up dirty watched keys for this connection
         with dirty_watched_keys_lock:
             dirty_watched_keys.pop(conn_id, None)
+        
+        # Clean up client subscriptions
+        with client_subscriptions_lock:
+            client_subscriptions.pop(conn_id, None)
         
         # Clean up replica connection if it was a replica
         if is_replica_connection and replica_id is not None:
