@@ -1806,6 +1806,31 @@ def execute_command(command_parts, is_propagated=False):
             return encode_integer(added_count + updated_count)
         else:
             return encode_integer(added_count)
+    elif command == "ZCARD":
+        # ZCARD key
+        # Returns the number of elements in the sorted set
+        if len(command_parts) < 2:
+            return encode_error("ERR wrong number of arguments for 'zcard' command")
+        
+        key = command_parts[1]
+        
+        with store_lock:
+            if is_key_expired(key):
+                # Key has expired, treat as non-existent
+                return encode_integer(0)
+            
+            if key not in store:
+                # Key doesn't exist
+                return encode_integer(0)
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Return the number of members in the sorted set
+            return encode_integer(len(zset))
     elif command == "ZRANK":
         # ZRANK key member
         # Returns the 0-based rank of the member in the sorted set ordered by increasing score
