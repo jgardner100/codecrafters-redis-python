@@ -1199,6 +1199,11 @@ def execute_command(command_parts, is_propagated=False):
             combined_response += encode_integer(i + 1)
         
         return combined_response
+    elif command == "UNSUBSCRIBE":
+        # Handle UNSUBSCRIBE command
+        # This will be handled in handle_client since it needs per-connection state
+        # This is just a placeholder - the real logic is in handle_client
+        return b""
     elif command == "PUBLISH":
         # Handle PUBLISH command
         # PUBLISH channel_name message_contents
@@ -1709,6 +1714,98 @@ def execute_command(command_parts, is_propagated=False):
                     return encode_array([key, element])
 
         return encode_null_array()
+    elif command == "ZADD":
+        # ZADD key [NX|XX] [CH] score member [score member ...]
+        # Returns the number of elements added
+        if len(command_parts) < 4:
+            return encode_error("ERR wrong number of arguments for 'zadd' command")
+        
+        key = command_parts[1]
+        
+        # Parse options
+        i = 2
+        nx_xx_flag = None
+        ch_flag = False
+        
+        while i < len(command_parts):
+            opt = command_parts[i].upper()
+            if opt == "NX":
+                nx_xx_flag = "NX"
+                i += 1
+            elif opt == "XX":
+                nx_xx_flag = "XX"
+                i += 1
+            elif opt == "CH":
+                ch_flag = True
+                i += 1
+            else:
+                break
+        
+        # Parse score-member pairs
+        remaining = command_parts[i:]
+        if len(remaining) % 2 != 0:
+            return encode_error("ERR syntax error")
+        
+        pairs = []
+        for j in range(0, len(remaining), 2):
+            try:
+                score = float(remaining[j])
+                member = remaining[j + 1]
+                pairs.append((score, member))
+            except ValueError:
+                return encode_error("ERR value is not a valid float")
+        
+        # Initialize the sorted set if it doesn't exist
+        with store_lock:
+            if is_key_expired(key):
+                store[key] = {}
+            
+            if key not in store:
+                store[key] = {}
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set (a dict with score->member mappings)
+            if not isinstance(zset, dict) or "_zset" in zset:
+                # It's already a proper zset (has _zset marker) or needs initialization
+                pass
+            elif len(zset) > 0 and not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Mark this as a sorted set by using a dict
+            added_count = 0
+            updated_count = 0
+            
+            for score, member in pairs:
+                member_exists = member in zset
+                
+                if nx_xx_flag == "NX" and member_exists:
+                    # NX: only add new elements
+                    continue
+                elif nx_xx_flag == "XX" and not member_exists:
+                    # XX: only update existing elements
+                    continue
+                
+                if member_exists:
+                    # Update existing member
+                    old_score = zset[member]
+                    if old_score != score:
+                        updated_count += 1
+                        zset[member] = score
+                else:
+                    # Add new member
+                    added_count += 1
+                    zset[member] = score
+        
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
+        
+        # Return the number of elements added (or changed if CH flag is set)
+        if ch_flag:
+            return encode_integer(added_count + updated_count)
+        else:
+            return encode_integer(added_count)
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
@@ -2107,7 +2204,20 @@ def get_key_type(key):
             # Check if it's a stream (has a special marker)
             if "_stream_entries" in value:
                 return "stream"
-            # Otherwise treat as hash
+            # Check if it's a sorted set (members as keys, scores as values)
+            # A zset is just a dict with no special markers
+            # We can tell if it looks like a zset by checking if values are numbers
+            elif len(value) > 0:
+                # Check if all values are numbers (score-like)
+                all_numeric = True
+                for v in value.values():
+                    try:
+                        float(v)
+                    except (ValueError, TypeError):
+                        all_numeric = False
+                        break
+                if all_numeric:
+                    return "zset"
             return "hash"
         else:
             # Default to string for unknown types
@@ -2553,16 +2663,15 @@ def handle_client(conn, addr):
                             if len(command_parts) > 1:
                                 channels_to_remove = command_parts[1:]
                             else:
+                                # UNSUBSCRIBE with no arguments means unsubscribe from all channels
                                 with client_subscriptions_lock:
                                     channels_to_remove = list(client_subscriptions[conn_id])
                             
                             for channel in channels_to_remove:
+                                # Get current subscription count before removal
                                 with client_subscriptions_lock:
                                     if channel in client_subscriptions[conn_id]:
                                         client_subscriptions[conn_id].remove(channel)
-                                        subscription_count = len(client_subscriptions[conn_id])
-                                    else:
-                                        subscription_count = len(client_subscriptions[conn_id])
                                 
                                 # Also remove this connection from the subscribers list for the channel
                                 with subscribers_lock:
@@ -2570,6 +2679,10 @@ def handle_client(conn, addr):
                                         subscribers[channel].discard(conn_id)
                                         if len(subscribers[channel]) == 0:
                                             del subscribers[channel]
+                                
+                                # Get the remaining subscription count
+                                with client_subscriptions_lock:
+                                    subscription_count = len(client_subscriptions[conn_id])
                                 
                                 # Send unsubscription confirmation
                                 response = b"*3\r\n"
