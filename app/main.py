@@ -2454,6 +2454,35 @@ def execute_command(command_parts, is_propagated=False):
             
             # Return the bit value
             return encode_integer(bit_val)
+    elif command == "STRLEN":
+        # STRLEN key
+        # Returns the length of the string stored at key in bytes
+        # If the key does not exist, returns 0
+        if len(command_parts) < 2:
+            return encode_error("ERR wrong number of arguments for 'strlen' command")
+        
+        key = command_parts[1]
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                # Key doesn't exist, return 0
+                return encode_integer(0)
+            
+            # Get the value
+            if key not in store:
+                # Key doesn't exist, return 0
+                return encode_integer(0)
+            
+            value = store[key]
+            
+            if isinstance(value, str):
+                # Return the length in bytes
+                byte_length = len(value.encode('utf-8'))
+                return encode_integer(byte_length)
+            else:
+                # Not a string, error
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
     else:
         return encode_error("ERR unknown command")
 
