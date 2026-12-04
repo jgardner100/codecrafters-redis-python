@@ -1849,6 +1849,68 @@ def execute_command(command_parts, is_propagated=False):
             
             # Should never reach here if member exists in the set
             return encode_null_bulk_string()
+    elif command == "ZRANGE":
+        # ZRANGE key start stop [BYSCORE | BYLEX] [REV] [LIMIT offset count] [WITHSCORES]
+        # For this stage, we only support: ZRANGE key start stop [WITHSCORES]
+        if len(command_parts) < 4:
+            return encode_error("ERR wrong number of arguments for 'zrange' command")
+        
+        key = command_parts[1]
+        
+        try:
+            start = int(command_parts[2])
+            stop = int(command_parts[3])
+        except ValueError:
+            return encode_error("ERR value is not an integer or out of range")
+        
+        # Check for optional WITHSCORES argument
+        withscores = False
+        if len(command_parts) > 4:
+            if command_parts[4].upper() == "WITHSCORES":
+                withscores = True
+        
+        with store_lock:
+            if is_key_expired(key):
+                # Key has expired
+                return encode_array([])
+            
+            if key not in store:
+                # Key doesn't exist
+                return encode_array([])
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Build a list of (score, member) pairs and sort by score, then by member name
+            members_with_scores = [(score, m) for m, score in zset.items()]
+            members_with_scores.sort(key=lambda x: (x[0], x[1]))
+            
+            # Handle negative indices
+            zset_length = len(members_with_scores)
+            start = normalize_index(start, zset_length)
+            stop = normalize_index(stop, zset_length)
+            
+            # Check if start is out of range or start > stop
+            if start >= zset_length or start > stop:
+                return encode_array([])
+            
+            # Adjust stop if it's beyond the end
+            if stop >= zset_length:
+                stop = zset_length - 1
+            
+            # Get the members in range
+            result = []
+            for idx in range(start, stop + 1):
+                score, member = members_with_scores[idx]
+                result.append(member)
+                if withscores:
+                    # Convert score to string for RESP encoding
+                    result.append(str(score))
+            
+            return encode_array(result)
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
