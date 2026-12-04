@@ -2393,6 +2393,67 @@ def execute_command(command_parts, is_propagated=False):
         
         # Return the old bit value
         return encode_integer(old_bit)
+    elif command == "GETBIT":
+        # GETBIT key offset
+        # Returns the bit stored at the given offset in a bitmap
+        # If the key does not exist or offset is beyond the bitmap, returns 0
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'getbit' command")
+        
+        key = command_parts[1]
+        
+        try:
+            offset = int(command_parts[2])
+        except ValueError:
+            return encode_error("ERR value is not an integer or out of range")
+        
+        # Validate offset
+        if offset < 0:
+            return encode_error("ERR bit offset is not an integer or out of range")
+        
+        # Maximum offset is 512MB * 8 bits = 4294967295 bits
+        # For this stage, we'll use a reasonable limit
+        if offset > 536870911:  # 512MB in bits
+            return encode_error("ERR bit offset is not an integer or out of range")
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                # Key doesn't exist, return 0
+                return encode_integer(0)
+            
+            # Get the existing bitmap (as bytes if stored as string)
+            if key not in store:
+                # Key doesn't exist, return 0
+                return encode_integer(0)
+            
+            existing = store[key]
+            if isinstance(existing, str):
+                try:
+                    # Convert string representation back to bytes
+                    bitmap_bytes = bytearray(existing.encode('latin-1'))
+                except:
+                    # If conversion fails, treat as non-existent
+                    return encode_integer(0)
+            else:
+                # Not a string, error
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Calculate which byte contains this bit
+            byte_offset = offset // 8
+            bit_offset = 7 - (offset % 8)  # Redis numbers bits from left to right (MSB first)
+            
+            # Check if offset is beyond the bitmap
+            if byte_offset >= len(bitmap_bytes):
+                # Offset is beyond bitmap, return 0
+                return encode_integer(0)
+            
+            # Get the bit value
+            byte_val = bitmap_bytes[byte_offset]
+            bit_val = (byte_val >> bit_offset) & 1
+            
+            # Return the bit value
+            return encode_integer(bit_val)
     else:
         return encode_error("ERR unknown command")
 
