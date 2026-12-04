@@ -1806,6 +1806,43 @@ def execute_command(command_parts, is_propagated=False):
             return encode_integer(added_count + updated_count)
         else:
             return encode_integer(added_count)
+    elif command == "ZREM":
+        # ZREM key member [member ...]
+        # Returns the number of elements removed from the sorted set
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'zrem' command")
+        
+        key = command_parts[1]
+        members_to_remove = command_parts[2:]
+        
+        with store_lock:
+            if is_key_expired(key):
+                # Key has expired, treat as non-existent
+                return encode_integer(0)
+            
+            if key not in store:
+                # Key doesn't exist
+                return encode_integer(0)
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Remove each member and count how many were actually removed
+            removed_count = 0
+            for member in members_to_remove:
+                if member in zset:
+                    del zset[member]
+                    removed_count += 1
+        
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
+        
+        # Return the number of members removed
+        return encode_integer(removed_count)
     elif command == "ZCARD":
         # ZCARD key
         # Returns the number of elements in the sorted set
