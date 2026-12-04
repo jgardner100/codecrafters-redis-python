@@ -1806,6 +1806,49 @@ def execute_command(command_parts, is_propagated=False):
             return encode_integer(added_count + updated_count)
         else:
             return encode_integer(added_count)
+    elif command == "ZRANK":
+        # ZRANK key member
+        # Returns the 0-based rank of the member in the sorted set ordered by increasing score
+        # If members have the same score, they are ordered lexicographically
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'zrank' command")
+        
+        key = command_parts[1]
+        member = command_parts[2]
+        
+        with store_lock:
+            if is_key_expired(key):
+                # Key has expired, treat as non-existent
+                return encode_null_bulk_string()
+            
+            if key not in store:
+                # Key doesn't exist
+                return encode_null_bulk_string()
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Check if the member exists in the sorted set
+            if member not in zset:
+                return encode_null_bulk_string()
+            
+            # Get the score of the member
+            member_score = zset[member]
+            
+            # Build a list of (score, member) pairs and sort by score, then by member name
+            members_with_scores = [(score, m) for m, score in zset.items()]
+            members_with_scores.sort(key=lambda x: (x[0], x[1]))
+            
+            # Find the rank (0-based index) of the member
+            for rank, (score, m) in enumerate(members_with_scores):
+                if m == member:
+                    return encode_integer(rank)
+            
+            # Should never reach here if member exists in the set
+            return encode_null_bulk_string()
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
