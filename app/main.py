@@ -474,7 +474,8 @@ def is_write_command(command):
         "HSET", "HDEL", "HINCRBY", "HINCRBYFLOAT",
         "ZADD", "ZREM", "ZINCRBY",
         "XADD", "XDEL", "XTRIM",
-        "FLUSHDB", "FLUSHALL", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST"
+        "FLUSHDB", "FLUSHALL", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
+        "SETBIT"
     }
     return command in write_commands
 
@@ -2312,6 +2313,86 @@ def execute_command(command_parts, is_propagated=False):
             return encode_streams_response(result)
         else:
             return encode_null_array()
+    elif command == "SETBIT":
+        # SETBIT key offset value
+        # Sets the bit at offset to value (0 or 1)
+        # Returns the original bit value at that offset
+        if len(command_parts) < 4:
+            return encode_error("ERR wrong number of arguments for 'setbit' command")
+        
+        key = command_parts[1]
+        
+        try:
+            offset = int(command_parts[2])
+            value = int(command_parts[3])
+        except ValueError:
+            return encode_error("ERR value is not an integer or out of range")
+        
+        # Validate offset and value
+        if offset < 0:
+            return encode_error("ERR bit offset is not an integer or out of range")
+        
+        if value not in (0, 1):
+            return encode_error("ERR bit is not an integer or out of range")
+        
+        # Maximum offset is 512MB * 8 bits = 4294967295 bits
+        # For this stage, we'll use a reasonable limit
+        if offset > 536870911:  # 512MB in bits
+            return encode_error("ERR bit offset is not an integer or out of range")
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                bitmap_bytes = bytearray()
+            else:
+                # Get the existing bitmap (as bytes if stored as string)
+                if key in store:
+                    existing = store[key]
+                    if isinstance(existing, str):
+                        try:
+                            # Convert string representation back to bytes
+                            bitmap_bytes = bytearray(existing.encode('latin-1'))
+                        except:
+                            # If conversion fails, treat as new bitmap
+                            bitmap_bytes = bytearray()
+                    else:
+                        # Not a string, error
+                        return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+                else:
+                    bitmap_bytes = bytearray()
+            
+            # Calculate which byte contains this bit
+            byte_offset = offset // 8
+            bit_offset = 7 - (offset % 8)  # Redis numbers bits from left to right (MSB first)
+            
+            # Extend bitmap if necessary
+            if byte_offset >= len(bitmap_bytes):
+                # Pad with zeros
+                bitmap_bytes.extend(bytearray(byte_offset + 1 - len(bitmap_bytes)))
+            
+            # Get the old bit value
+            old_byte = bitmap_bytes[byte_offset]
+            old_bit = (old_byte >> bit_offset) & 1
+            
+            # Set the new bit value
+            if value == 1:
+                # Set the bit to 1
+                bitmap_bytes[byte_offset] |= (1 << bit_offset)
+            else:
+                # Set the bit to 0
+                bitmap_bytes[byte_offset] &= ~(1 << bit_offset)
+            
+            # Store the bitmap back as a string
+            store[key] = bitmap_bytes.decode('latin-1')
+            # Remove any expiry since this is a modification
+            expiry_times.pop(key, None)
+        
+        # Mark the key as dirty for all watching connections
+        if not is_propagated:
+            mark_key_dirty(key)
+        
+        # Return the old bit value
+        return encode_integer(old_bit)
     else:
         return encode_error("ERR unknown command")
 
