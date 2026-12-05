@@ -109,6 +109,12 @@ appendfsync = "everysec"  # How often to flush AOF to disk
 aof_file_handle = None
 aof_file_lock = threading.Lock()
 
+# Constants for GEOADD validation
+GEOADD_LONGITUDE_MIN = -180.0
+GEOADD_LONGITUDE_MAX = 180.0
+GEOADD_LATITUDE_MIN = -85.05112878
+GEOADD_LATITUDE_MAX = 85.05112878
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -1136,6 +1142,28 @@ def load_rdb_file(file_path):
         return False
 
 
+def validate_geoadd_coordinates(longitude, latitude):
+    """
+    Validate longitude and latitude values for GEOADD command.
+    
+    Valid ranges (per EPSG:3857/Web Mercator):
+    - Longitude: -180° to +180° (inclusive)
+    - Latitude: -85.05112878° to +85.05112878° (inclusive)
+    
+    Returns: (is_valid, invalid_type)
+    where invalid_type is None if valid, or "longitude" or "latitude" if invalid.
+    """
+    # Check longitude bounds
+    if longitude < GEOADD_LONGITUDE_MIN or longitude > GEOADD_LONGITUDE_MAX:
+        return False, "longitude"
+    
+    # Check latitude bounds
+    if latitude < GEOADD_LATITUDE_MIN or latitude > GEOADD_LATITUDE_MAX:
+        return False, "latitude"
+    
+    return True, None
+
+
 def execute_command(command_parts, is_propagated=False):
     """
     Execute a single command and return the response as a bytes object (raw RESP).
@@ -2021,9 +2049,25 @@ def execute_command(command_parts, is_propagated=False):
         if len(args) % 3 != 0:
             return encode_error("ERR syntax error")
         
-        # For this stage, we return 1 for the number of locations added
-        # We don't actually validate or store the coordinates
-        # In later stages, we'll implement the actual geo storage
+        # Validate all coordinates before making any changes
+        for i in range(0, len(args), 3):
+            longitude_str = args[i]
+            latitude_str = args[i + 1]
+            
+            try:
+                longitude = float(longitude_str)
+                latitude = float(latitude_str)
+            except ValueError:
+                return encode_error("ERR valid longitude,latitude expected")
+            
+            # Validate coordinate ranges
+            is_valid, invalid_type = validate_geoadd_coordinates(longitude, latitude)
+            if not is_valid:
+                # Format error message based on which coordinate is invalid
+                if invalid_type == "longitude":
+                    return encode_error(f"ERR invalid longitude,latitude pair {longitude},{latitude}")
+                elif invalid_type == "latitude":
+                    return encode_error(f"ERR invalid longitude,latitude pair {longitude},{latitude}")
         
         # Initialize the geo set if it doesn't exist (using a sorted set internally)
         with store_lock:
@@ -2046,12 +2090,9 @@ def execute_command(command_parts, is_propagated=False):
                 latitude_str = args[i + 1]
                 member = args[i + 2]
                 
-                # Parse coordinates (for now, just store them as-is)
-                try:
-                    longitude = float(longitude_str)
-                    latitude = float(latitude_str)
-                except ValueError:
-                    return encode_error("ERR valid longitude,latitude expected")
+                # Parse coordinates (already validated above)
+                longitude = float(longitude_str)
+                latitude = float(latitude_str)
                 
                 # Check if member already exists
                 if member not in geoset:
