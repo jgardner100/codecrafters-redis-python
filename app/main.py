@@ -943,6 +943,29 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     return distance
 
 
+def convert_distance_unit(distance_meters, unit):
+    """
+    Convert distance from meters to the specified unit.
+    
+    Args:
+        distance_meters: Distance in meters
+        unit: Target unit ("m", "km", "ft", "mi")
+    
+    Returns:
+        Distance in the specified unit
+    """
+    if unit == "m":
+        return distance_meters
+    elif unit == "km":
+        return distance_meters / 1000.0
+    elif unit == "ft":
+        return distance_meters * 3.28084
+    elif unit == "mi":
+        return distance_meters / 1609.34
+    else:
+        return distance_meters
+
+
 # ============================================================================
 # RDB FILE PARSING FUNCTIONS
 # ============================================================================
@@ -2326,18 +2349,87 @@ def execute_command(command_parts, is_propagated=False):
             distance_meters = haversine_distance(lat1, lon1, lat2, lon2)
             
             # Convert to the requested unit
-            if unit == "m":
-                distance = distance_meters
-            elif unit == "km":
-                distance = distance_meters / 1000.0
-            elif unit == "ft":
-                distance = distance_meters * 3.28084
-            elif unit == "mi":
-                distance = distance_meters / 1609.34
+            distance = convert_distance_unit(distance_meters, unit)
             
             # Return the distance as a bulk string
             # Format with sufficient precision
             return encode_bulk_string(str(distance))
+    elif command == "GEOSEARCH":
+        # GEOSEARCH key FROMLONLAT longitude latitude BYRADIUS radius unit
+        # Returns locations within the specified radius
+        if len(command_parts) < 8:
+            return encode_error("ERR wrong number of arguments for 'geosearch' command")
+        
+        key = command_parts[1]
+        
+        # Parse FROMLONLAT
+        if command_parts[2].upper() != "FROMLONLAT":
+            return encode_error("ERR syntax error")
+        
+        try:
+            search_lon = float(command_parts[3])
+            search_lat = float(command_parts[4])
+        except (ValueError, IndexError):
+            return encode_error("ERR valid longitude,latitude expected")
+        
+        # Parse BYRADIUS
+        if command_parts[5].upper() != "BYRADIUS":
+            return encode_error("ERR syntax error")
+        
+        try:
+            radius_value = float(command_parts[6])
+            radius_unit = command_parts[7].lower()
+        except (ValueError, IndexError):
+            return encode_error("ERR syntax error")
+        
+        # Validate radius unit
+        valid_units = {"m", "km", "ft", "mi"}
+        if radius_unit not in valid_units:
+            return encode_error("ERR unsupported unit provided. please use M, KM, FT, MI")
+        
+        # Convert radius to meters
+        if radius_unit == "m":
+            radius_meters = radius_value
+        elif radius_unit == "km":
+            radius_meters = radius_value * 1000.0
+        elif radius_unit == "ft":
+            radius_meters = radius_value / 3.28084
+        elif radius_unit == "mi":
+            radius_meters = radius_value * 1609.34
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                # Key has expired, return empty array
+                return encode_array([])
+            
+            # Check if key exists
+            if key not in store:
+                # Key doesn't exist, return empty array
+                return encode_array([])
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Find all locations within the radius
+            matching_locations = []
+            
+            for member, score in zset.items():
+                # Decode the geohash score to get latitude and longitude
+                member_lat, member_lon = geohash_decode(score)
+                
+                # Calculate distance from search point to this location
+                distance = haversine_distance(search_lat, search_lon, member_lat, member_lon)
+                
+                # Check if within radius
+                if distance <= radius_meters:
+                    matching_locations.append(member)
+            
+            # Return the matching locations as a RESP array
+            return encode_array(matching_locations)
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
