@@ -475,7 +475,7 @@ def is_write_command(command):
         "ZADD", "ZREM", "ZINCRBY",
         "XADD", "XDEL", "XTRIM",
         "FLUSHDB", "FLUSHALL", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
-        "SETBIT", "BITOP"
+        "SETBIT", "BITOP", "GEOADD"
     }
     return command in write_commands
 
@@ -2008,6 +2008,65 @@ def execute_command(command_parts, is_propagated=False):
             
             # Return the score as a bulk string
             return encode_bulk_string(str(score))
+    elif command == "GEOADD":
+        # GEOADD key longitude latitude member [longitude latitude member ...]
+        # Returns the number of elements added to the sorted set
+        if len(command_parts) < 5:
+            return encode_error("ERR wrong number of arguments for 'geoadd' command")
+        
+        key = command_parts[1]
+        
+        # Parse longitude, latitude, member triples
+        args = command_parts[2:]
+        if len(args) % 3 != 0:
+            return encode_error("ERR syntax error")
+        
+        # For this stage, we return 1 for the number of locations added
+        # We don't actually validate or store the coordinates
+        # In later stages, we'll implement the actual geo storage
+        
+        # Initialize the geo set if it doesn't exist (using a sorted set internally)
+        with store_lock:
+            if is_key_expired(key):
+                store[key] = {}
+            
+            if key not in store:
+                store[key] = {}
+            
+            geoset = store[key]
+            
+            # Validate it's a dict (can be a geo set or sorted set)
+            if not isinstance(geoset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Count how many locations were added
+            added_count = 0
+            for i in range(0, len(args), 3):
+                longitude_str = args[i]
+                latitude_str = args[i + 1]
+                member = args[i + 2]
+                
+                # Parse coordinates (for now, just store them as-is)
+                try:
+                    longitude = float(longitude_str)
+                    latitude = float(latitude_str)
+                except ValueError:
+                    return encode_error("ERR valid longitude,latitude expected")
+                
+                # Check if member already exists
+                if member not in geoset:
+                    added_count += 1
+                
+                # Store the location (for now, just store as-is without actual geo indexing)
+                # In later stages, we'll compute geohash or store coordinates properly
+                geoset[member] = {"longitude": longitude, "latitude": latitude}
+        
+        # Mark the key as dirty for all watching connections (but not for propagated commands)
+        if not is_propagated:
+            mark_key_dirty(key)
+        
+        # Return the number of locations added
+        return encode_integer(added_count)
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
