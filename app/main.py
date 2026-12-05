@@ -68,6 +68,17 @@ dirty_watched_keys_lock = threading.Lock()
 authenticated_users = {}
 authenticated_users_lock = threading.Lock()
 
+# Dictionary to track users
+acl_users_lock = threading.Lock()
+acl_users = {
+    "default": {
+        "flags": set(),  # e.g., {"on", "nopass", "allkeys", "allcommands"} in later stages
+        "passwords": set(),  # SHA-256 hex digests if AUTH / ACL SETUSER is added later
+        "keys": set(),
+        "commands": set(),
+    }
+}
+
 # Metrics tracking
 start_time = time.time()
 active_connections = 0
@@ -130,6 +141,13 @@ GEO_LONG_MAX = 180.0
 
 # Earth's radius in meters (exact value used by Redis)
 EARTH_RADIUS_M = 6372797.560856
+
+def encode_acl_user(user_info):
+  flags = sorted(user_info.get("flags", set()))
+  response = b"*2\r\n"
+  response += encode_bulk_string("flags")
+  response += encode_array(flags)
+  return response
 
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
@@ -1045,18 +1063,6 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
             return encode_bulk_string(command_parts[1])
         else:
             return b"-ERR wrong number of arguments for 'echo' command\r\n"
-    elif command == "ACL":
-        if len(command_parts) < 2:
-            return encode_error("ERR wrong number of arguments for 'acl' command")
-        
-        subcommand = command_parts[1].upper()
-        
-        if subcommand == "WHOAMI":
-            with authenticated_users_lock:
-                username = authenticated_users.get(conn_id, "default") if conn_id is not None else "default"
-            return encode_bulk_string(username)
-        else:
-            return encode_error("ERR Unknown ACL subcommand or wrong number of arguments")
     elif command == "SUBSCRIBE":
         if len(command_parts) < 2:
             return encode_error("ERR wrong number of arguments for 'subscribe' command")
@@ -2339,6 +2345,31 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
             expiry_times.pop(dest_key, None)
             
             return encode_integer(len(result_bitmap))
+    elif command == "ACL":
+      if len(command_parts) < 2:
+        return encode_error("ERR wrong number of arguments for 'acl' command")
+
+      subcommand = command_parts[1].upper()
+
+      if subcommand == "GETUSER":
+        if len(command_parts) < 3:
+          return encode_error(
+              "ERR wrong number of arguments for 'acl|getuser' command"
+          )
+
+        username = command_parts[2]
+        if username == "default":
+          return b"*2\r\n$5\r\nflags\r\n*0\r\n"
+
+        return encode_null_bulk_string()
+      elif subcommand == "WHOAMI":
+          with authenticated_users_lock:
+              username = authenticated_users.get(conn_id, "default") if conn_id is not None else "default"
+          return encode_bulk_string(username)
+      else:
+        return encode_error(
+            f"ERR unknown subcommand '{command_parts[1]}' for 'acl' command"
+        )
     else:
         return encode_error("ERR unknown command")
 
