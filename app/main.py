@@ -144,9 +144,13 @@ EARTH_RADIUS_M = 6372797.560856
 
 def encode_acl_user(user_info):
   flags = sorted(user_info.get("flags", set()))
-  response = b"*2\r\n"
+  passwords = sorted(user_info.get("passwords", set()))
+
+  response = b"*4\r\n"
   response += encode_bulk_string("flags")
   response += encode_array(flags)
+  response += encode_bulk_string("passwords")
+  response += encode_array(passwords)
   return response
 
 # Empty RDB file (binary representation)
