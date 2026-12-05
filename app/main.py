@@ -2454,6 +2454,78 @@ def execute_command(command_parts, is_propagated=False):
             
             # Return the bit value
             return encode_integer(bit_val)
+    elif command == "BITCOUNT":
+        # BITCOUNT key [start end]
+        # Returns the number of set bits (1s) in a bitmap
+        # Optional start and end parameters specify a byte range (like GETRANGE)
+        if len(command_parts) < 2:
+            return encode_error("ERR wrong number of arguments for 'bitcount' command")
+        
+        key = command_parts[1]
+        start = None
+        end = None
+        
+        # Parse optional start and end parameters
+        if len(command_parts) >= 4:
+            try:
+                start = int(command_parts[2])
+                end = int(command_parts[3])
+            except ValueError:
+                return encode_error("ERR value is not an integer or out of range")
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                # Key doesn't exist, return 0
+                return encode_integer(0)
+            
+            # Get the existing bitmap (as bytes if stored as string)
+            if key not in store:
+                # Key doesn't exist, return 0
+                return encode_integer(0)
+            
+            existing = store[key]
+            if isinstance(existing, str):
+                try:
+                    # Convert string representation back to bytes
+                    bitmap_bytes = bytearray(existing.encode('latin-1'))
+                except:
+                    # If conversion fails, treat as non-existent
+                    return encode_integer(0)
+            else:
+                # Not a string, error
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # If no start/end specified, count all bits
+            if start is None:
+                bytes_to_count = bitmap_bytes
+            else:
+                # Handle negative indices (like Python list slicing)
+                length = len(bitmap_bytes)
+                if start < 0:
+                    start = max(0, length + start)
+                if end < 0:
+                    end = max(0, length + end)
+                
+                # Clamp to valid range
+                start = max(0, min(start, length))
+                end = max(0, min(end, length))
+                
+                # Extract the byte range (inclusive on both ends)
+                if start > end:
+                    bytes_to_count = bytearray()
+                else:
+                    bytes_to_count = bitmap_bytes[start:end + 1]
+            
+            # Count the number of set bits
+            bit_count = 0
+            for byte in bytes_to_count:
+                # Count bits in this byte using Brian Kernighan's algorithm
+                while byte:
+                    byte &= byte - 1  # Remove the rightmost set bit
+                    bit_count += 1
+            
+            return encode_integer(bit_count)
     elif command == "STRLEN":
         # STRLEN key
         # Returns the length of the string stored at key in bytes
