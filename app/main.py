@@ -115,6 +115,13 @@ GEOADD_LONGITUDE_MAX = 180.0
 GEOADD_LATITUDE_MIN = -85.05112878
 GEOADD_LATITUDE_MAX = 85.05112878
 
+# Geohashing constants
+# WGS84 bounds
+GEO_LAT_MIN = -85.05112878
+GEO_LAT_MAX = 85.05112878
+GEO_LONG_MIN = -180.0
+GEO_LONG_MAX = 180.0
+
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
 # Format: "REDIS" + "0009" + 0xFF (EOF marker) + 8-byte checksum (all zeros for now)
@@ -829,6 +836,50 @@ def deliver_message_to_subscribers(channel_name, message_contents):
                 except (socket.error, BrokenPipeError) as e:
                     print(f"Failed to deliver message to subscriber {conn_id}: {e}")
                     # Note: We don't remove the connection here, it will be cleaned up when the connection closes
+
+
+# ============================================================================
+# GEOHASHING FUNCTIONS
+# ============================================================================
+
+GEO_STEP = 26
+GEO_LAT_MIN = -85.05112878
+GEO_LAT_MAX = 85.05112878
+GEO_LONG_MIN = -180.0
+GEO_LONG_MAX = 180.0
+
+
+def _quantize_to_26_bits(value, min_val, max_val):
+  normalized = (value - min_val) / (max_val - min_val)
+  # Clamp to [0, 1) so max_val maps cleanly to (1 << 26) - 1
+  normalized = max(0.0, min(normalized, 1.0 - 1e-12))
+  return int(normalized * (1 << GEO_STEP))
+
+
+def interleave_bits(lat_bits, lon_bits, bit_precision=GEO_STEP):
+  """Interleave lon and lat bits into a (2 * bit_precision)-bit integer."""
+  hash_code = 0
+  for i in range(bit_precision - 1, -1, -1):
+    lon_bit = (lon_bits >> i) & 1
+    lat_bit = (lat_bits >> i) & 1
+    hash_code = (hash_code << 1) | lon_bit
+    hash_code = (hash_code << 1) | lat_bit
+  return float(hash_code)
+
+
+def latitude_to_bits(latitude):
+  return _quantize_to_26_bits(latitude, GEO_LAT_MIN, GEO_LAT_MAX)
+
+
+def longitude_to_bits(longitude):
+  return _quantize_to_26_bits(longitude, GEO_LONG_MIN, GEO_LONG_MAX)
+
+
+def geohash_encode(latitude, longitude):
+  """Encode latitude and longitude into Redis's 52-bit geohash score."""
+  lat_bits = latitude_to_bits(latitude)
+  lon_bits = longitude_to_bits(longitude)
+  return interleave_bits(lat_bits, lon_bits, GEO_STEP)
 
 
 # ============================================================================
@@ -1999,7 +2050,7 @@ def execute_command(command_parts, is_propagated=False):
                 result.append(member)
                 if withscores:
                     # Convert score to string for RESP encoding
-                    result.append(str(score))
+                    result.append(str(int(score) if score == int(score) else score))
             
             return encode_array(result)
     elif command == "ZSCORE":
@@ -2035,10 +2086,13 @@ def execute_command(command_parts, is_propagated=False):
             score = zset[member]
             
             # Return the score as a bulk string
-            return encode_bulk_string(str(score))
+            # If it's a whole number (from geohashing), format without decimal point
+            if score == int(score):
+                return encode_bulk_string(str(int(score)))
+            else:
+                return encode_bulk_string(str(score))
     elif command == "GEOADD":
         # GEOADD key longitude latitude member [longitude latitude member ...]
-        # For this stage, store locations in a sorted set with hardcoded score 0
         # Returns the number of elements added to the sorted set
         if len(command_parts) < 5:
             return encode_error("ERR wrong number of arguments for 'geoadd' command")
@@ -2051,9 +2105,11 @@ def execute_command(command_parts, is_propagated=False):
             return encode_error("ERR syntax error")
         
         # Validate all coordinates before making any changes
+        locations = []
         for i in range(0, len(args), 3):
             longitude_str = args[i]
             latitude_str = args[i + 1]
+            member = args[i + 2]
             
             try:
                 longitude = float(longitude_str)
@@ -2069,6 +2125,10 @@ def execute_command(command_parts, is_propagated=False):
                     return encode_error(f"ERR invalid longitude,latitude pair {longitude},{latitude}")
                 elif invalid_type == "latitude":
                     return encode_error(f"ERR invalid longitude,latitude pair {longitude},{latitude}")
+            
+            # Calculate the geohash score for this location
+            geohash_score = geohash_encode(latitude, longitude)
+            locations.append((member, geohash_score))
         
         # Initialize the sorted set if it doesn't exist
         with store_lock:
@@ -2086,21 +2146,13 @@ def execute_command(command_parts, is_propagated=False):
             
             # Count how many locations were added
             added_count = 0
-            for i in range(0, len(args), 3):
-                longitude_str = args[i]
-                latitude_str = args[i + 1]
-                member = args[i + 2]
-                
-                # Parse coordinates (already validated above)
-                longitude = float(longitude_str)
-                latitude = float(latitude_str)
-                
+            for member, geohash_score in locations:
                 # Check if member already exists
                 if member not in zset:
                     added_count += 1
                 
-                # Store the location in the sorted set with hardcoded score 0
-                zset[member] = 0
+                # Store the location in the sorted set with the calculated geohash score
+                zset[member] = geohash_score
         
         # Mark the key as dirty for all watching connections (but not for propagated commands)
         if not is_propagated:
