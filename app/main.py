@@ -884,32 +884,28 @@ def geohash_encode(latitude, longitude):
 
 def geohash_decode(score):
   """
-  Decode a 52-bit geohash score back to latitude and longitude.
-  
+  Decode a 52-bit geohash score back to latitude and longitude (cell center).
+
   Returns (latitude, longitude) tuple.
   """
   hash_code = int(score)
-  
-  # De-interleave the bits to get lat_bits and lon_bits
+
   lat_bits = 0
   lon_bits = 0
-  
+
   for i in range(GEO_STEP - 1, -1, -1):
-    # Extract lon bit (more significant bit in the interleaved pair)
     lon_bit = (hash_code >> (2 * i + 1)) & 1
     lon_bits = (lon_bits << 1) | lon_bit
-    
-    # Extract lat bit (less significant bit in the interleaved pair)
+
     lat_bit = (hash_code >> (2 * i)) & 1
     lat_bits = (lat_bits << 1) | lat_bit
-  
-  # Dequantize the bits back to lat/lon values
-  lat_normalized = lat_bits / float((1 << GEO_STEP) - 1)
-  lon_normalized = lon_bits / float((1 << GEO_STEP) - 1)
-  
+
+  lat_normalized = (lat_bits + 0.5) / float(1 << GEO_STEP)
+  lon_normalized = (lon_bits + 0.5) / float(1 << GEO_STEP)
+
   latitude = GEO_LAT_MIN + lat_normalized * (GEO_LAT_MAX - GEO_LAT_MIN)
   longitude = GEO_LONG_MIN + lon_normalized * (GEO_LONG_MAX - GEO_LONG_MIN)
-  
+
   return latitude, longitude
 
 
@@ -2205,26 +2201,18 @@ def execute_command(command_parts, is_propagated=False):
             # Check if key has expired
             if is_key_expired(key):
                 # Key has expired, all members return nil
-                result = []
+                result = b"*" + str(len(members)).encode() + b"\r\n"
                 for _ in members:
-                    result.append(encode_null_array())
-                # Combine all responses
-                response = b"*" + str(len(members)).encode() + b"\r\n"
-                for r in result:
-                    response += r
-                return response
+                    result += encode_null_array()
+                return result
             
             # Check if key exists
             if key not in store:
                 # Key doesn't exist, all members return nil
-                result = []
+                result = b"*" + str(len(members)).encode() + b"\r\n"
                 for _ in members:
-                    result.append(encode_null_array())
-                # Combine all responses
-                response = b"*" + str(len(members)).encode() + b"\r\n"
-                for r in result:
-                    response += r
-                return response
+                    result += encode_null_array()
+                return result
             
             zset = store[key]
             
@@ -2242,10 +2230,9 @@ def execute_command(command_parts, is_propagated=False):
                     latitude, longitude = geohash_decode(score)
                     
                     # Format as a nested array [longitude, latitude]
-                    # For now, hardcode values as "0" per the requirements
                     response += b"*2\r\n"
-                    response += encode_bulk_string("0")
-                    response += encode_bulk_string("0")
+                    response += encode_bulk_string(str(longitude))
+                    response += encode_bulk_string(str(latitude))
                 else:
                     # Member doesn't exist, return null array
                     response += encode_null_array()
