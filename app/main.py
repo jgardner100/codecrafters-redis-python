@@ -69,6 +69,11 @@ dirty_watched_keys_lock = threading.Lock()
 authenticated_users = {}
 authenticated_users_lock = threading.Lock()
 
+# Dictionary to track whether a connection is authenticated
+# Format: {connection_id: bool}
+authenticated_connections = {}
+authenticated_connections_lock = threading.Lock()
+
 # Dictionary to track users
 acl_users_lock = threading.Lock()
 acl_users = {
@@ -1060,7 +1065,13 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
     if server_role == "master" and is_write_command(command) and not is_propagated:
         propagate_command_to_replicas(command_parts)
         append_command_to_aof(command_parts)
-    
+ 
+    if command != "AUTH" and conn_id is not None:
+      with authenticated_connections_lock:
+        is_authed = authenticated_connections.get(conn_id, False)
+      if not is_authed:
+        return encode_error("NOAUTH Authentication required.")
+   
     if command == "PING":
         return b"+PONG\r\n"
     elif command == "ECHO":
@@ -2419,6 +2430,8 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
           if conn_id is not None:
             with authenticated_users_lock:
               authenticated_users[conn_id] = username
+            with authenticated_connections_lock:
+              authenticated_connections[conn_id] = True
           return encode_simple_string("OK")
 
         return encode_error(
@@ -2705,8 +2718,14 @@ def handle_client(conn, addr):
     with client_subscription_modes_lock:
         client_subscription_modes[conn_id] = False
     
+    with acl_users_lock:
+        default_nopass = "nopass" in acl_users.get("default", {}).get("flags", set())
+
     with authenticated_users_lock:
-        authenticated_users[conn_id] = "default"
+        authenticated_users[conn_id] = "default" if default_nopass else None
+
+    with authenticated_connections_lock:
+        authenticated_connections[conn_id] = default_nopass
     
     with connection_sockets_lock:
         connection_sockets[conn_id] = conn
@@ -2963,7 +2982,10 @@ def handle_client(conn, addr):
         
         with connection_sockets_lock:
             connection_sockets.pop(conn_id, None)
-        
+
+        with authenticated_connections_lock:
+            authenticated_connections.pop(conn_id, None)
+
         if is_replica_connection and replica_id is not None:
             with replicas_lock:
                 if replica_id in replicas:
