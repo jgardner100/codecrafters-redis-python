@@ -2397,8 +2397,35 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
         return encode_error(
             f"ERR unknown subcommand '{command_parts[1]}' for 'acl' command"
         )
+    elif command == "AUTH":
+      if len(command_parts) != 3:
+        return encode_error("ERR wrong number of arguments for 'auth' command")
+
+      username = command_parts[1]
+      password = command_parts[2]
+      password_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+      with acl_users_lock:
+        user_info = acl_users.get(username)
+        if user_info is None:
+          return encode_error(
+              "WRONGPASS invalid username-password pair or user is disabled."
+          )
+
+        flags = user_info.get("flags", set())
+        passwords = user_info.get("passwords", set())
+
+        if "nopass" in flags or password_hash in passwords:
+          if conn_id is not None:
+            with authenticated_users_lock:
+              authenticated_users[conn_id] = username
+          return encode_simple_string("OK")
+
+        return encode_error(
+            "WRONGPASS invalid username-password pair or user is disabled."
+        )
     else:
-        return encode_error("ERR unknown command")
+      return encode_error("ERR unknown command")
 
 
 def get_stream_entries_after_id(entries, stream_id_str):
