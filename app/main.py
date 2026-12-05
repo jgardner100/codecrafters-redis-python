@@ -882,6 +882,37 @@ def geohash_encode(latitude, longitude):
   return interleave_bits(lat_bits, lon_bits, GEO_STEP)
 
 
+def geohash_decode(score):
+  """
+  Decode a 52-bit geohash score back to latitude and longitude.
+  
+  Returns (latitude, longitude) tuple.
+  """
+  hash_code = int(score)
+  
+  # De-interleave the bits to get lat_bits and lon_bits
+  lat_bits = 0
+  lon_bits = 0
+  
+  for i in range(GEO_STEP - 1, -1, -1):
+    # Extract lon bit (more significant bit in the interleaved pair)
+    lon_bit = (hash_code >> (2 * i + 1)) & 1
+    lon_bits = (lon_bits << 1) | lon_bit
+    
+    # Extract lat bit (less significant bit in the interleaved pair)
+    lat_bit = (hash_code >> (2 * i)) & 1
+    lat_bits = (lat_bits << 1) | lat_bit
+  
+  # Dequantize the bits back to lat/lon values
+  lat_normalized = lat_bits / float((1 << GEO_STEP) - 1)
+  lon_normalized = lon_bits / float((1 << GEO_STEP) - 1)
+  
+  latitude = GEO_LAT_MIN + lat_normalized * (GEO_LAT_MAX - GEO_LAT_MIN)
+  longitude = GEO_LONG_MIN + lon_normalized * (GEO_LONG_MAX - GEO_LONG_MIN)
+  
+  return latitude, longitude
+
+
 # ============================================================================
 # RDB FILE PARSING FUNCTIONS
 # ============================================================================
@@ -2160,6 +2191,66 @@ def execute_command(command_parts, is_propagated=False):
         
         # Return the number of locations added
         return encode_integer(added_count)
+    elif command == "GEOPOS":
+        # GEOPOS key member [member ...]
+        # Returns the longitude and latitude of each location
+        # For non-existent members, returns nil
+        if len(command_parts) < 3:
+            return encode_error("ERR wrong number of arguments for 'geopos' command")
+        
+        key = command_parts[1]
+        members = command_parts[2:]
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                # Key has expired, all members return nil
+                result = []
+                for _ in members:
+                    result.append(encode_null_array())
+                # Combine all responses
+                response = b"*" + str(len(members)).encode() + b"\r\n"
+                for r in result:
+                    response += r
+                return response
+            
+            # Check if key exists
+            if key not in store:
+                # Key doesn't exist, all members return nil
+                result = []
+                for _ in members:
+                    result.append(encode_null_array())
+                # Combine all responses
+                response = b"*" + str(len(members)).encode() + b"\r\n"
+                for r in result:
+                    response += r
+                return response
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Build response array
+            response = b"*" + str(len(members)).encode() + b"\r\n"
+            
+            for member in members:
+                if member in zset:
+                    # Member exists, return its longitude and latitude
+                    score = zset[member]
+                    latitude, longitude = geohash_decode(score)
+                    
+                    # Format as a nested array [longitude, latitude]
+                    # For now, hardcode values as "0" per the requirements
+                    response += b"*2\r\n"
+                    response += encode_bulk_string("0")
+                    response += encode_bulk_string("0")
+                else:
+                    # Member doesn't exist, return null array
+                    response += encode_null_array()
+            
+            return response
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
