@@ -9,6 +9,7 @@ import base64
 import os
 import struct
 import math
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -2370,6 +2371,28 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
           with authenticated_users_lock:
               username = authenticated_users.get(conn_id, "default") if conn_id is not None else "default"
           return encode_bulk_string(username)
+      elif subcommand == "SETUSER":
+        if len(command_parts) < 3:
+          return encode_error(
+              "ERR wrong number of arguments for 'acl|setuser' command"
+          )
+
+        username = command_parts[2]
+        rules = command_parts[3:]
+
+        with acl_users_lock:
+          user_info = acl_users.get(username)
+          if user_info is None:
+            return encode_error(f"ERR User '{username}' not found")
+
+          for rule in rules:
+            if rule.startswith(">") and len(rule) > 1:
+              password = rule[1:]
+              pwd_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+              user_info["passwords"].add(pwd_hash)
+              user_info["flags"].discard("nopass")
+
+        return encode_simple_string("OK")
       else:
         return encode_error(
             f"ERR unknown subcommand '{command_parts[1]}' for 'acl' command"
