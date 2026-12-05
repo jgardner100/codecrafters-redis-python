@@ -72,7 +72,7 @@ authenticated_users_lock = threading.Lock()
 acl_users_lock = threading.Lock()
 acl_users = {
     "default": {
-        "flags": set(),  # e.g., {"on", "nopass", "allkeys", "allcommands"} in later stages
+        "flags": {"nopass"},
         "passwords": set(),  # SHA-256 hex digests if AUTH / ACL SETUSER is added later
         "keys": set(),
         "commands": set(),
@@ -2350,7 +2350,6 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
         return encode_error("ERR wrong number of arguments for 'acl' command")
 
       subcommand = command_parts[1].upper()
-
       if subcommand == "GETUSER":
         if len(command_parts) < 3:
           return encode_error(
@@ -2358,10 +2357,11 @@ def execute_command(command_parts, is_propagated=False, conn_id=None):
           )
 
         username = command_parts[2]
-        if username == "default":
-          return b"*2\r\n$5\r\nflags\r\n*0\r\n"
-
-        return encode_null_bulk_string()
+        with acl_users_lock:
+          user_info = acl_users.get(username)
+          if user_info is None:
+            return encode_null_bulk_string()
+          return encode_acl_user(user_info)
       elif subcommand == "WHOAMI":
           with authenticated_users_lock:
               username = authenticated_users.get(conn_id, "default") if conn_id is not None else "default"
