@@ -475,7 +475,7 @@ def is_write_command(command):
         "ZADD", "ZREM", "ZINCRBY",
         "XADD", "XDEL", "XTRIM",
         "FLUSHDB", "FLUSHALL", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
-        "SETBIT"
+        "SETBIT", "BITOP"
     }
     return command in write_commands
 
@@ -2345,18 +2345,13 @@ def execute_command(command_parts, is_propagated=False):
             if is_key_expired(key):
                 bitmap_bytes = bytearray()
             else:
-                # Get the existing bitmap (as bytes if stored as string)
+                # Get the existing bitmap (as bytes if stored as bytes object)
                 if key in store:
                     existing = store[key]
-                    if isinstance(existing, str):
-                        try:
-                            # Convert string representation back to bytes
-                            bitmap_bytes = bytearray(existing.encode('latin-1'))
-                        except:
-                            # If conversion fails, treat as new bitmap
-                            bitmap_bytes = bytearray()
+                    if isinstance(existing, bytes):
+                        bitmap_bytes = bytearray(existing)
                     else:
-                        # Not a string, error
+                        # Not bytes, error
                         return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
                 else:
                     bitmap_bytes = bytearray()
@@ -2382,8 +2377,8 @@ def execute_command(command_parts, is_propagated=False):
                 # Set the bit to 0
                 bitmap_bytes[byte_offset] &= ~(1 << bit_offset)
             
-            # Store the bitmap back as a string
-            store[key] = bitmap_bytes.decode('latin-1')
+            # Store the bitmap back as bytes
+            store[key] = bytes(bitmap_bytes)
             # Remove any expiry since this is a modification
             expiry_times.pop(key, None)
         
@@ -2422,22 +2417,21 @@ def execute_command(command_parts, is_propagated=False):
                 # Key doesn't exist, return 0
                 return encode_integer(0)
             
-            # Get the existing bitmap (as bytes if stored as string)
+            # Get the existing bitmap (as bytes if stored as bytes object)
             if key not in store:
                 # Key doesn't exist, return 0
                 return encode_integer(0)
             
             existing = store[key]
-            if isinstance(existing, str):
-                try:
-                    # Convert string representation back to bytes
-                    bitmap_bytes = bytearray(existing.encode('latin-1'))
-                except:
-                    # If conversion fails, treat as non-existent
-                    return encode_integer(0)
+            if isinstance(existing, bytes):
+              bitmap_bytes = bytearray(existing)
+            elif isinstance(existing, str):
+              bitmap_bytes = bytearray(existing.encode("utf-8"))
             else:
-                # Not a string, error
-                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+              return encode_error(
+                  "WRONGTYPE Operation against a key holding the wrong kind of"
+                  " value"
+              )
             
             # Calculate which byte contains this bit
             byte_offset = offset // 8
@@ -2479,21 +2473,16 @@ def execute_command(command_parts, is_propagated=False):
                 # Key doesn't exist, return 0
                 return encode_integer(0)
             
-            # Get the existing bitmap (as bytes if stored as string)
+            # Get the existing bitmap (as bytes if stored as bytes object)
             if key not in store:
                 # Key doesn't exist, return 0
                 return encode_integer(0)
             
             existing = store[key]
-            if isinstance(existing, str):
-                try:
-                    # Convert string representation back to bytes
-                    bitmap_bytes = bytearray(existing.encode('latin-1'))
-                except:
-                    # If conversion fails, treat as non-existent
-                    return encode_integer(0)
+            if isinstance(existing, bytes):
+                bitmap_bytes = bytearray(existing)
             else:
-                # Not a string, error
+                # Not bytes, error
                 return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
             
             # If no start/end specified, count all bits
@@ -2548,13 +2537,111 @@ def execute_command(command_parts, is_propagated=False):
             
             value = store[key]
             
-            if isinstance(value, str):
-                # Return the length in bytes
+            if isinstance(value, bytes):
+                # For bytes, return the length directly
+                return encode_integer(len(value))
+            elif isinstance(value, str):
+                # For strings, return the length in bytes when encoded as UTF-8
                 byte_length = len(value.encode('utf-8'))
                 return encode_integer(byte_length)
             else:
                 # Not a string, error
                 return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+    elif command == "BITOP":
+        # BITOP AND/OR/XOR/NOT destination key [key ...]
+        # Performs bitwise operation on bitmaps and stores result at destination
+        # For this stage, we support BITOP AND with two or more source keys
+        if len(command_parts) < 4:
+            return encode_error("ERR wrong number of arguments for 'bitop' command")
+        
+        operation = command_parts[1].upper()
+        dest_key = command_parts[2]
+        source_keys = command_parts[3:]
+        
+        # Validate operation
+        if operation not in ("AND", "OR", "XOR", "NOT"):
+            return encode_error("ERR syntax error")
+        
+        if operation == "NOT":
+            # NOT operation takes exactly one source key
+            if len(source_keys) != 1:
+                return encode_error("ERR BITOP NOT takes exactly 1 source key")
+        elif len(source_keys) < 1:
+            return encode_error("ERR at least 1 source key is needed for BITOP")
+        
+        with store_lock:
+            # Collect all source bitmaps
+            source_bitmaps = []
+            max_len = 0
+            
+            for src_key in source_keys:
+                # Check if key has expired
+                if is_key_expired(src_key):
+                    # Treat as empty bitmap (all zeros)
+                    bitmap_bytes = bytearray()
+                else:
+                    # Get the bitmap
+                    if src_key not in store:
+                        # Non-existent key treated as all zeros
+                        bitmap_bytes = bytearray()
+                    else:
+                        existing = store[src_key]
+                        if isinstance(existing, bytes):
+                            bitmap_bytes = bytearray(existing)
+                        else:
+                            # Not bytes, error
+                            return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+                
+                source_bitmaps.append(bitmap_bytes)
+                max_len = max(max_len, len(bitmap_bytes))
+            
+            # Pad all bitmaps to the same length with zeros
+            for i in range(len(source_bitmaps)):
+                if len(source_bitmaps[i]) < max_len:
+                    source_bitmaps[i].extend(bytearray(max_len - len(source_bitmaps[i])))
+            
+            # Perform the BITOP operation
+            if operation == "AND":
+                # Initialize result with all 1s (0xFF for each byte)
+                result_bitmap = bytearray([0xFF] * max_len) if max_len > 0 else bytearray()
+                
+                # AND each source bitmap with the result
+                for src_bitmap in source_bitmaps:
+                    for i in range(max_len):
+                        result_bitmap[i] &= src_bitmap[i]
+            
+            elif operation == "OR":
+                # Initialize result with all 0s
+                result_bitmap = bytearray([0x00] * max_len) if max_len > 0 else bytearray()
+                
+                # OR each source bitmap with the result
+                for src_bitmap in source_bitmaps:
+                    for i in range(max_len):
+                        result_bitmap[i] |= src_bitmap[i]
+            
+            elif operation == "XOR":
+                # Initialize result with all 0s
+                result_bitmap = bytearray([0x00] * max_len) if max_len > 0 else bytearray()
+                
+                # XOR each source bitmap with the result
+                for src_bitmap in source_bitmaps:
+                    for i in range(max_len):
+                        result_bitmap[i] ^= src_bitmap[i]
+            
+            elif operation == "NOT":
+                # NOT operation - bitwise complement of single source
+                result_bitmap = bytearray()
+                if len(source_bitmaps) > 0:
+                    src_bitmap = source_bitmaps[0]
+                    result_bitmap = bytearray([~byte & 0xFF for byte in src_bitmap])
+            
+            # Store the result at destination key as bytes
+            store[dest_key] = bytes(result_bitmap)
+            # Remove any expiry
+            expiry_times.pop(dest_key, None)
+            
+            # Return the length of the resulting bitmap in bytes
+            return encode_integer(len(result_bitmap))
     else:
         return encode_error("ERR unknown command")
 
@@ -2639,6 +2726,8 @@ def get_key_type(key):
         value = store[key]
         
         if isinstance(value, str):
+            return "string"
+        elif isinstance(value, bytes):
             return "string"
         elif isinstance(value, list):
             return "list"
