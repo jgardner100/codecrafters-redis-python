@@ -2038,6 +2038,7 @@ def execute_command(command_parts, is_propagated=False):
             return encode_bulk_string(str(score))
     elif command == "GEOADD":
         # GEOADD key longitude latitude member [longitude latitude member ...]
+        # For this stage, store locations in a sorted set with hardcoded score 0
         # Returns the number of elements added to the sorted set
         if len(command_parts) < 5:
             return encode_error("ERR wrong number of arguments for 'geoadd' command")
@@ -2069,7 +2070,7 @@ def execute_command(command_parts, is_propagated=False):
                 elif invalid_type == "latitude":
                     return encode_error(f"ERR invalid longitude,latitude pair {longitude},{latitude}")
         
-        # Initialize the geo set if it doesn't exist (using a sorted set internally)
+        # Initialize the sorted set if it doesn't exist
         with store_lock:
             if is_key_expired(key):
                 store[key] = {}
@@ -2077,10 +2078,10 @@ def execute_command(command_parts, is_propagated=False):
             if key not in store:
                 store[key] = {}
             
-            geoset = store[key]
+            zset = store[key]
             
-            # Validate it's a dict (can be a geo set or sorted set)
-            if not isinstance(geoset, dict):
+            # Validate it's a dict (sorted set)
+            if not isinstance(zset, dict):
                 return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
             
             # Count how many locations were added
@@ -2095,12 +2096,11 @@ def execute_command(command_parts, is_propagated=False):
                 latitude = float(latitude_str)
                 
                 # Check if member already exists
-                if member not in geoset:
+                if member not in zset:
                     added_count += 1
                 
-                # Store the location (for now, just store as-is without actual geo indexing)
-                # In later stages, we'll compute geohash or store coordinates properly
-                geoset[member] = {"longitude": longitude, "latitude": latitude}
+                # Store the location in the sorted set with hardcoded score 0
+                zset[member] = 0
         
         # Mark the key as dirty for all watching connections (but not for propagated commands)
         if not is_propagated:
