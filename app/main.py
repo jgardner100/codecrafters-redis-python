@@ -8,6 +8,7 @@ import sys
 import base64
 import os
 import struct
+import math
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -121,6 +122,9 @@ GEO_LAT_MIN = -85.05112878
 GEO_LAT_MAX = 85.05112878
 GEO_LONG_MIN = -180.0
 GEO_LONG_MAX = 180.0
+
+# Earth's radius in meters (exact value used by Redis)
+EARTH_RADIUS_M = 6372797.560856
 
 # Empty RDB file (binary representation)
 # This is a valid minimal RDB file with REDIS header, version 9, and EOF marker
@@ -907,6 +911,36 @@ def geohash_decode(score):
   longitude = GEO_LONG_MIN + lon_normalized * (GEO_LONG_MAX - GEO_LONG_MIN)
 
   return latitude, longitude
+
+
+def haversine_distance(lat1, lon1, lat2, lon2):
+    """
+    Calculate the great circle distance between two points on Earth using the Haversine formula.
+    
+    Args:
+        lat1, lon1: Latitude and longitude of first point in degrees
+        lat2, lon2: Latitude and longitude of second point in degrees
+    
+    Returns:
+        Distance in meters
+    """
+    # Convert to radians
+    lat1_rad = math.radians(lat1)
+    lon1_rad = math.radians(lon1)
+    lat2_rad = math.radians(lat2)
+    lon2_rad = math.radians(lon2)
+    
+    # Haversine formula
+    dlat = lat2_rad - lat1_rad
+    dlon = lon2_rad - lon1_rad
+    
+    a = math.sin(dlat / 2.0) ** 2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlon / 2.0) ** 2
+    c = 2.0 * math.asin(math.sqrt(a))
+    
+    # Calculate distance
+    distance = EARTH_RADIUS_M * c
+    
+    return distance
 
 
 # ============================================================================
@@ -2238,6 +2272,72 @@ def execute_command(command_parts, is_propagated=False):
                     response += encode_null_array()
             
             return response
+    elif command == "GEODIST":
+        # GEODIST key member1 member2 [m|km|ft|mi]
+        # Returns the distance between two members of a geo key
+        if len(command_parts) < 4:
+            return encode_error("ERR wrong number of arguments for 'geodist' command")
+        
+        key = command_parts[1]
+        member1 = command_parts[2]
+        member2 = command_parts[3]
+        
+        # Parse optional unit argument (default is meters)
+        unit = "m"
+        if len(command_parts) > 4:
+            unit = command_parts[4].lower()
+        
+        # Validate unit
+        valid_units = {"m", "km", "ft", "mi"}
+        if unit not in valid_units:
+            return encode_error("ERR unsupported unit provided. please use M, KM, FT, MI")
+        
+        with store_lock:
+            # Check if key has expired
+            if is_key_expired(key):
+                # Key has expired
+                return encode_null_bulk_string()
+            
+            # Check if key exists
+            if key not in store:
+                # Key doesn't exist
+                return encode_null_bulk_string()
+            
+            zset = store[key]
+            
+            # Validate it's a sorted set
+            if not isinstance(zset, dict):
+                return encode_error("WRONGTYPE Operation against a key holding the wrong kind of value")
+            
+            # Check if both members exist
+            if member1 not in zset or member2 not in zset:
+                # At least one member doesn't exist
+                return encode_null_bulk_string()
+            
+            # Get the geohash scores for both members
+            score1 = zset[member1]
+            score2 = zset[member2]
+            
+            # Decode the geohash scores to get latitude and longitude
+            lat1, lon1 = geohash_decode(score1)
+            lat2, lon2 = geohash_decode(score2)
+            
+            # Calculate the distance using Haversine formula
+            distance_meters = haversine_distance(lat1, lon1, lat2, lon2)
+            
+            # Convert to the requested unit
+            if unit == "m":
+                distance = distance_meters
+            elif unit == "km":
+                distance = distance_meters / 1000.0
+            elif unit == "ft":
+                distance = distance_meters * 3.28084
+            elif unit == "mi":
+                distance = distance_meters / 1609.34
+            
+            # Return the distance as a bulk string
+            # Format with sufficient precision
+            return encode_bulk_string(str(distance))
     elif command == "XADD":
         if len(command_parts) < 4:
             return encode_error("ERR wrong number of arguments for 'xadd' command")
